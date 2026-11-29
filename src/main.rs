@@ -14,6 +14,8 @@
 //! the mouse and cursor positions the terminal reports are moved back.
 
 mod center;
+#[cfg(all(test, feature = "ghostty"))]
+mod ghostty;
 mod links;
 mod screen;
 

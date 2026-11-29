@@ -45,6 +45,13 @@ pub struct Center {
     asked_at: Instant,
 }
 
+/// Whether `piece` erases, inserts or deletes at the cursor: what calls off a pending wrap
+/// without moving the cursor anywhere else.
+fn calls_off_a_wrap(piece: &[u8]) -> bool {
+    let [0x1b, b'[', params @ .., last] = piece else { return false };
+    matches!(last, b'K' | b'J' | b'X' | b'P' | b'@') && params.iter().all(|b| b.is_ascii_digit() || matches!(b, b';' | b'?'))
+}
+
 /// The length of the control character or `CSI` sequence `bytes` starts with, if it is
 /// all there and has nothing unusual inside it; otherwise 0.
 fn whole_piece(bytes: &[u8]) -> usize {
@@ -307,15 +314,15 @@ impl Center {
                             }
                         }
                         // In a color it has to be kept out of the margins, which takes a look.
-                        b'K' if digits(b"") && plain_ground => {}
+                        // So does erasing with a wrap pending, which calls the wrap off.
+                        b'K' if digits(b"") && plain_ground && room > 0 => {}
                         // Forward, short of the last column, where the two terminals differ.
                         b'C' if digits(b"") && room > self.column_named(params, false) => {
                             room -= self.column_named(params, false);
                         }
-                        // Up, down, and erasing in the display: the column stays. Up and down
-                        // call off a pending wrap, like a line feed.
-                        b'A' | b'B' if digits(b"") && room > 0 => {}
-                        b'J' if digits(b"") => {}
+                        // Up, down, and erasing in the display: the column stays, but for a
+                        // pending wrap, which they call off like a line feed.
+                        b'A' | b'B' | b'J' if digits(b"") && room > 0 => {}
                         b'h' | b'l' if keeps_the_cursor(params) => {}
                         b'H' | b'f' | b'G' | b'`' if digits(b";") => {
                             if centered {
@@ -373,6 +380,21 @@ impl Center {
 
     /// Send on one complete character or control sequence, which `inner` has already read.
     fn pass(&mut self, piece: &[u8], outer: &mut Screen, out: &mut Vec<u8>) {
+        if let Some((c, count)) = self.inner.take_repeat() {
+            let mut bytes = [0; 4];
+            let one = c.encode_utf8(&mut bytes).as_bytes();
+            for _ in 0..count {
+                self.inner.feed(one);
+                if self.left > 0 {
+                    // Written out, so that each one wraps where the program's terminal wraps it.
+                    self.pass(one, outer, out);
+                }
+            }
+            if self.left > 0 {
+                return;
+            }
+            // With no margin the terminal wraps them there itself, and is sent what was written.
+        }
         let wrapped = self.inner.take_autowrapped();
         if self.inner.cpr_queries != self.asked {
             self.asked = self.inner.cpr_queries;
@@ -388,6 +410,11 @@ impl Center {
         outer.watch_past(self.left + self.width);
         match piece[0] {
             0x1b => {
+                if calls_off_a_wrap(piece) {
+                    // The program's cursor is back in its last column, which is where the
+                    // erasing starts; the terminal's is still a column past it.
+                    self.pin(outer, out);
+                }
                 let start = out.len();
                 match self.rewrite(piece, out) {
                     true => outer.feed(&out[start..]),
@@ -396,12 +423,23 @@ impl Center {
             }
             0x00..=0x1f | 0x7f => send(piece, outer, out),
             _ => {
+                // A wide character with one column left to go in, which the real terminal
+                // would draw half in the margin.
+                let cramped = outer.column() + 1 == self.left + self.width
+                    && leading_char(piece).is_some_and(|(c, _)| c.width() == Some(2));
                 if wrapped {
+                    if cramped {
+                        // The program's terminal blanks that column and wraps.
+                        send(b"\x1b[X", outer, out);
+                    }
                     // The program's terminal would have wrapped; the real one has room to spare.
                     send(b"\n", outer, out);
                     send_column(self.left, outer, out);
                 }
-                send(piece, outer, out);
+                // With wrapping off the program's terminal does not draw it at all.
+                if wrapped || !cramped {
+                    send(piece, outer, out);
+                }
             }
         }
         // For a margin that changed in the middle of a string this piece has just ended.
@@ -422,6 +460,12 @@ impl Center {
         let pen = outer.pen();
         let colored = outer.erases_in_color();
         let mut wipe = Vec::new();
+        let edge = self.left + self.width;
+        if outer.line(row).cells[edge - 1].width == 2 {
+            // A wide character half way out goes whole, and the half inside is erased in
+            // the color that erasing has now, as the program's terminal leaves it.
+            wipe.extend_from_slice(format!("\x1b[{edge}G\x1b[X").as_bytes());
+        }
         if colored {
             wipe.extend_from_slice(b"\x1b[49m");
         }
@@ -460,6 +504,16 @@ impl Center {
         let split = rest.iter().position(|b| !(b.is_ascii_digit() || *b == b';')).unwrap_or(rest.len());
         let (params, inter) = rest.split_at(split);
 
+        if inter.is_empty() && last == b'P' && params.iter().all(u8::is_ascii_digit) {
+            // What moves up from the right has to come from the program's edge, not from
+            // the margin, which may have been painted: delete, then put as many blanks in
+            // there, which are in the color that erasing has now.
+            let (_, col) = self.inner.cursor();
+            let count = self.column_named(params, false).min(self.width - col);
+            let edge = self.left + self.width;
+            into.extend_from_slice(format!("\x1b[{count}P\x1b[{}G\x1b[{count}@", edge - count + 1).as_bytes());
+            return true;
+        }
         if inter.is_empty() && last == b'K' && self.inner.erases_in_color() {
             return match self.erase_in_line(params) {
                 Some(erase) => {
@@ -506,10 +560,7 @@ impl Center {
     /// Erase part of the row without touching the margins. `pin` puts the cursor back after.
     fn erase_in_line(&self, params: &[u8]) -> Option<Vec<u8>> {
         let (_, col) = self.inner.cursor();
-        let waiting_to_wrap = self.inner.column() > col;
         let erase = match params {
-            // With the cursor past the last column there is nothing to its right.
-            b"" | b"0" if waiting_to_wrap => String::new(),
             b"" | b"0" => format!("\x1b[{}X", self.width - col),
             b"1" => format!("\x1b[{}G\x1b[{}X", self.left + 1, col + 1),
             b"2" => format!("\x1b[{}G\x1b[{}X", self.left + 1, self.width),
@@ -522,6 +573,9 @@ impl Center {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "ghostty")]
+    use crate::screen::tests::jumble;
+    use crate::screen::tests::jumble_with;
 
     const ROWS: usize = 12;
     const WIDTH: usize = 40;
@@ -578,9 +632,88 @@ mod tests {
         }
     }
 
+    /// The same as `assert_same_picture`, as Ghostty's terminal sees it: every cell of the
+    /// program's screen the same `left` columns over, style and all, and empty margins.
+    /// `grounds`: the background of empty cells is looked at too. Not for just any output:
+    /// erasing the display and scrolling in a color paint the margins, and Ghostty repaints
+    /// the cell that a wide character left empty when it wrapped, whenever something is
+    /// erased, inserted or deleted on that row afterwards.
+    #[cfg(feature = "ghostty")]
+    fn assert_same_picture_in_ghostty(narrow: &crate::ghostty::Ghostty, wide: &crate::ghostty::Ghostty, left: usize, grounds: bool, at: &str) {
+        use ghostty_vt::style::StyleColor;
+        let ((rows, width), (_, real)) = (narrow.size(), wide.size());
+        let seen = |mut cell: crate::ghostty::Shown| {
+            if !grounds {
+                cell.ground = StyleColor::None;
+            }
+            cell
+        };
+        for row in 0..rows {
+            for col in 0..real {
+                let ours = seen(wide.cell(row, col));
+                if (left..left + width).contains(&col) {
+                    assert_eq!(ours, seen(narrow.cell(row, col - left)), "row {row} column {col}: {at}");
+                } else {
+                    // A space that was written looks no different from an empty cell.
+                    let empty = ours.ch == ' ' && ours.style == Default::default() && ours.ground == StyleColor::None;
+                    assert!(empty, "row {row} column {col} in the margin is {ours:?}: {at}");
+                }
+            }
+        }
+        let (row, col) = narrow.cursor();
+        assert_eq!(wide.cursor(), (row, col + left), "cursor: {at}");
+    }
+
+    /// Feed `steps` to a centerer, and what the program wrote and what the terminal was
+    /// sent to two of Ghostty's terminals, comparing the two after every step.
+    #[cfg(feature = "ghostty")]
+    fn assert_centered_in_ghostty<S: AsRef<[u8]>>(steps: &[S], (rows, width, real): (usize, usize, usize), chunk: usize, grounds: bool, name: &str) {
+        use crate::ghostty::Ghostty;
+        let left = (real - width) / 2;
+        let fresh = || {
+            let mut center = Center::new(rows, width, left);
+            let mut outer = Screen::new(rows, real);
+            outer.set_cursor(0, 0);
+            let mut wide = Ghostty::new(rows, real);
+            let mut out = Vec::new();
+            center.pin(&mut outer, &mut out);
+            wide.feed(&out);
+            (center, outer, Ghostty::new(rows, width), wide)
+        };
+        let (mut center, mut outer, mut narrow, mut wide) = fresh();
+        let mut out = Vec::new();
+        for (n, step) in steps.iter().enumerate() {
+            out.clear();
+            for piece in step.as_ref().chunks(chunk) {
+                center.feed(piece, &mut outer, &mut out);
+            }
+            narrow.feed(step.as_ref());
+            wide.feed(&out);
+            if center.inner.off_the_map() || outer.forgotten() > 1 {
+                // Where terminals go different ways (see `off_the_map`), or the copy of the
+                // terminal's screen has forgotten what is on it, and with that what there
+                // is to keep out of the margins: start again.
+                (center, outer, narrow, wide) = fresh();
+            } else if center.inner.at_rest() {
+                let step = String::from_utf8_lossy(step.as_ref());
+                assert_same_picture_in_ghostty(&narrow, &wide, left, grounds, &format!("{name} step {n} ({step:?}), chunk {chunk}"));
+            }
+        }
+    }
+
     fn assert_same_picture_however_split<S: AsRef<[u8]>>(steps: &[S]) {
         for chunk in [usize::MAX, 1, 3, 7] {
             assert_same_picture(steps, chunk);
+        }
+        assert_same_picture_in_a_terminal(steps);
+    }
+
+    /// The part of that which a real terminal's own code judges, when it is there to ask
+    /// (the `ghostty` feature): on its own for what the vt100 crate gets wrong.
+    fn assert_same_picture_in_a_terminal<S: AsRef<[u8]>>(steps: &[S]) {
+        #[cfg(feature = "ghostty")]
+        for chunk in [usize::MAX, 1, 3, 7] {
+            assert_centered_in_ghostty(steps, (ROWS, WIDTH, REAL), chunk, true, "");
         }
         assert_eq!(centered(steps, 1).concat(), centered(steps, usize::MAX).concat());
     }
@@ -597,45 +730,45 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out), format!("a\x1b[{}Gbc", LEFT + 2));
     }
 
-    /// A long jumble of text and controls, the same for the same seed.
-    fn jumble(seed: u64, len: usize) -> Vec<u8> {
-        let mut state = seed;
-        let mut next = move |n: u64| {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (state >> 33) % n
-        };
-        let pieces: &[&str] = &[
-            "\r", "\n", "\r\n", "\x08", "\t", " ", "hello", "The quick brown fox jumps over the lazy dog", "\u{d55c}\u{ae00}",
-            "a\u{0301}", "\u{1f600}", "\x1b[K", "\x1b[1K", "\x1b[2K", "\x1b[J", "\x1b[2J", "\x1b[m", "\x1b[1;31;44m", "\x1b[38;5;196m",
-            "\x1b[48;2;1;2;3m", "\x1b[32m", "\x1b[104m", "\x1b[@", "\x1b[2P", "\x1b[5X", "\x1b[L", "\x1b[M", "\x1b7", "\x1b8", "\x1bM",
-            "\x1b[?7l", "\x1b[?7h", "\x1b[?1049h", "\x1b[?1049l", "\x1b[3;8r", "\x1b[r", "\x1b[3b", "\x1b]0;title\x07",
-            "\x1b]8;;http://x.example/\x1b\\link\x1b]8;;\x1b\\", "\x1b[?25l", "\x1b[?25h", "\x1b[?2026h", "\x1b[6n", "\x1b[A", "\x1b[3B",
-            "\x1b[10C", "\x1b[C", "\x1b[4D", "\x1b[G", "\x1b[H", "\x1b[;5H", "\x1b[1;2;3H", "\x1b[99999999999999999999G", "\x1b[?6h",
-            "\x1b[?6l", "\x1b]2;cut\x18", "\x1b[>4;2m", "\x1b[2;3;4;9$z", "\x1b[1;40H", "\x1b[1;41H",
-        ];
-        let mut out = Vec::new();
-        while out.len() < len {
-            match next(8) {
-                0 => out.extend(format!("\x1b[{};{}H", next(14), next(45)).bytes()),
-                1 => out.extend(format!("\x1b[{}G", next(45)).bytes()),
-                2 => out.extend((0..1 + next(60)).map(|_| b'a' + next(26) as u8)),
-                3 => out.extend("\u{ac00}".repeat(1 + next(30) as usize).bytes()),
-                _ => out.extend(pieces[next(pieces.len() as u64) as usize].bytes()),
-            }
-        }
-        out
-    }
-
     #[test]
     fn anything_comes_out_the_same_however_it_is_split() {
         // Whole stretches are sent on at once when they arrive whole, and piece by piece
         // when they do not: the terminal must be sent the same either way.
         for seed in 1..=24 {
-            let stream = jumble(seed, 6000);
+            // With some that terminals take differently, which only have to come out the same.
+            let stream = jumble_with(seed, 6000, &["\x1b[1;2;3H", "\x1b[2;3;4;9$z"]);
             let whole = centered(&[&stream], usize::MAX).concat();
             for chunk in [1, 2, 5, 64, 1000] {
                 assert!(centered(&[&stream], chunk).concat() == whole, "seed {seed}, in pieces of {chunk}");
             }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ghostty")]
+    fn anything_is_drawn_the_same_in_the_middle() {
+        // In pieces of 40 bytes, so that the picture is looked at often.
+        for seed in 1..=48 {
+            let stream = jumble(seed, 6000);
+            let steps: Vec<&[u8]> = stream.chunks(40).collect();
+            for chunk in [usize::MAX, 1] {
+                assert_centered_in_ghostty(&steps, (ROWS, WIDTH, REAL), chunk, false, &format!("seed {seed}"));
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ghostty")]
+    fn replayed_captures_look_the_same_centered_in_ghostty() {
+        let Ok(dir) = std::env::var("PTYOPT_CAPTURES") else { return };
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("raw") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let steps: Vec<&[u8]> = bytes.chunks(97).collect();
+            assert_centered_in_ghostty(&steps, (50, 80, 200), usize::MAX, true, &path.file_name().unwrap().to_string_lossy());
         }
     }
 
@@ -688,10 +821,20 @@ mod tests {
             long.as_str(),
             "\r\n",
             &"\u{d55c}".repeat(30),
-            "\x1b[1;38H12\u{ae00}3",
+            // With the last column erased: see below for what becomes of a character there.
+            "\x1b[1;40H\x1b[K\x1b[1;38H12\u{ae00}3",
             "\x1b[2;40Hx\x1b[3;40Hz\r\nnext",
             &format!("\x1b[12;1H{long}"),
         ]);
+        // A wide character with one column left wraps, and a terminal blanks that column
+        // (the vt100 crate leaves what was in it).
+        assert_same_picture_in_a_terminal(&[long.as_str(), "\x1b[1;38H12\u{ae00}3", "\x1b[45m\x1b[2;39Hx\u{ae00}"]);
+        assert_eq!(one("\x1b[2;39Hx\u{ae00}"), "\x1b[41G\x1b[2;79Hx\x1b[X\n\x1b[41G\u{ae00}");
+        // With wrapping off it is not drawn at all, and the last column keeps what it has.
+        assert_same_picture_in_a_terminal(&["\x1b[?7l\x1b[2;38Hab\u{ae00}c", "\u{ae00}\x1b[3b", "\x1b[?7h\u{ae00}"]);
+        // A repeat is written out, to wrap where the program's terminal wraps it.
+        assert_same_picture_in_a_terminal(&["\x1b[2;38Hab\x1b[5b", "\x1b[4;37H\u{ae00}\x1b[3b", "\x1b[6;1H\x1b[2b"]);
+        assert_eq!(one("\x1b[2;39Hab\x1b[2b"), "\x1b[41G\x1b[2;79Hab\n\x1b[41Gbb");
         // A terminal steps back from the last column to the one before it (the vt100 crate
         // does not): the cursor was one past the program's edge, so one step is not enough.
         assert_eq!(one("\x1b[2;40Hx\x08y"), "\x1b[41G\x1b[2;80Hx\x08\x1b[79Gy");
@@ -706,9 +849,20 @@ mod tests {
             "\x1b[44m\x1b[2;5Hbar\x1b[K",
             "\x1b[4;10Hmid\x1b[1K",
             "\x1b[6;10Hall\x1b[2K",
-            "\x1b[8;1H0123456789012345678901234567890123456789\x1b[K",
             "\x1b[0m\x1b[9;3Hplain\x1b[K\x1b[2K",
         ]);
+        // With a wrap pending the cursor is in the last column, which is erased with the rest
+        // (not by the vt100 crate), and the wrap is called off.
+        let full = "0123456789".repeat(4);
+        assert_same_picture_in_a_terminal(&[
+            format!("\x1b[44m\x1b[8;1H{full}\x1b[K"),
+            "x".to_string(),
+            format!("\x1b[0m\x1b[10;1H{full}\x1b[K"),
+            "y".to_string(),
+            format!("\x1b[11;1H{full}\x1b[2X\x1b[5;1H{full}\x1b[J"),
+            format!("\x1b[3;1H{full}\x1b[P\x1b[4;1H{full}\x1b[@z"),
+        ]);
+        assert_eq!(one(format!("\x1b[44m\x1b[8;1H{full}\x1b[K")), format!("\x1b[41G\x1b[44m\x1b[8;41H{full}\x1b[80G\x1b[1X"));
         // A plain erase is passed on as it is.
         assert_eq!(one("\x1b[K\x1b[2K"), "\x1b[41G\x1b[K\x1b[2K");
     }
@@ -822,7 +976,8 @@ mod tests {
     }
 
     /// How fast output gets through: `cargo test --release throughput -- --ignored --nocapture`.
-    /// With `PTYOPT_CAPTURES=dir`, recorded output of real programs is measured too.
+    /// With `PTYOPT_CAPTURES=dir`, recorded output of real programs is measured too, and
+    /// with `--features ghostty`, how fast Ghostty's terminal reads the same.
     #[test]
     #[ignore]
     fn throughput() {
@@ -848,7 +1003,7 @@ mod tests {
             let times = 8 * 1024 * 1024 / all.len().max(1);
             loads.push(("recorded programs".into(), all.repeat(times)));
         }
-        println!("{:18} {:>12} {:>12} {:>12}", "MB/s", "model only", "centered", "no margin");
+        println!("{:18} {:>12} {:>12} {:>12} {:>12} {:>12}", "MB/s", "model only", "cursor only", "ghostty", "centered", "no margin");
         for (name, bytes) in &loads {
             // The best of a few runs: the machine has other things to do.
             let best = |run: &dyn Fn()| {
@@ -861,6 +1016,22 @@ mod tests {
                     outer.feed(piece);
                 }
             });
+            // The model that follows the cursor and the modes without keeping the content.
+            let cursor = best(&|| {
+                let mut inner = Screen::without_content(rows, real);
+                for piece in bytes.chunks(16 * 1024) {
+                    inner.feed(piece);
+                }
+            });
+            #[cfg(feature = "ghostty")]
+            let ghostty = format!("{:.1}", best(&|| {
+                let mut terminal = crate::ghostty::Ghostty::new(rows, real);
+                for piece in bytes.chunks(16 * 1024) {
+                    terminal.feed(piece);
+                }
+            }));
+            #[cfg(not(feature = "ghostty"))]
+            let ghostty = "-";
             let rates: Vec<f64> = [left, 0]
                 .iter()
                 .map(|&left| {
@@ -875,7 +1046,7 @@ mod tests {
                     })
                 })
                 .collect();
-            println!("{name:18} {model:12.1} {:12.1} {:12.1}", rates[0], rates[1]);
+            println!("{name:18} {model:12.1} {cursor:12.1} {ghostty:>12} {:12.1} {:12.1}", rates[0], rates[1]);
         }
     }
 

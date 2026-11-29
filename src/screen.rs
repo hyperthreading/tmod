@@ -135,6 +135,19 @@ struct Saved {
     col: usize,
     pen: Pen,
     anchored: bool,
+    /// What a terminal keeps with the position: a wrap that was pending there, whether rows
+    /// count from the scroll region, and the character sets.
+    wrap_pending: bool,
+    origin: bool,
+    graphics: [bool; 2],
+    shifted: bool,
+}
+
+impl Saved {
+    /// What restoring gives when nothing was saved.
+    fn home(anchored: bool) -> Saved {
+        Saved { row: 0, col: 0, pen: Pen::default(), anchored, wrap_pending: false, origin: false, graphics: [false; 2], shifted: false }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -228,6 +241,9 @@ pub struct Screen {
     top: usize,
     bottom: usize,
     anchored: bool,
+    /// How many times the content has been forgotten, for tests that compare it.
+    #[cfg(all(test, feature = "ghostty"))]
+    forgotten: usize,
     origin: bool,
     margins: bool,
     autowrap: bool,
@@ -242,6 +258,8 @@ pub struct Screen {
     pub cpr_queries: u32,
     /// A character went to the next row because the previous one filled the last column.
     autowrapped: bool,
+    /// A repeat (`CSI b`) that was asked for and left to whoever takes it (see `take_repeat`).
+    repeat: Option<(char, usize)>,
     /// Mouse reporting modes the program has switched on, one bit each (see `mouse_bit`).
     mouse: u8,
     /// Only the cursor and modes are followed, not what is on the screen (see `without_content`).
@@ -266,7 +284,7 @@ impl Screen {
         let rows = rows.max(1);
         let cols = cols.max(1);
         let grid = vec![Row::blank(cols); rows];
-        let unknown = Saved { row: 0, col: 0, pen: Pen::default(), anchored: false };
+        let unknown = Saved::home(false);
         Screen {
             rows,
             cols,
@@ -284,6 +302,8 @@ impl Screen {
             top: 0,
             bottom: rows - 1,
             anchored: false,
+            #[cfg(all(test, feature = "ghostty"))]
+            forgotten: 0,
             origin: false,
             margins: false,
             autowrap: true,
@@ -296,6 +316,7 @@ impl Screen {
             last_char: None,
             cpr_queries: 0,
             autowrapped: false,
+            repeat: None,
             mouse: 0,
             blind: false,
             edge: usize::MAX,
@@ -349,7 +370,8 @@ impl Screen {
 
     /// The cursor's column, counting a cursor that is waiting to wrap as one past the edge.
     pub fn column(&self) -> usize {
-        self.col + self.wrap_pending as usize
+        // With wrapping off the next character goes in the last column again.
+        self.col + (self.wrap_pending && self.autowrap) as usize
     }
 
     /// Nothing is half read: the next byte starts a new character or sequence.
@@ -365,6 +387,28 @@ impl Screen {
     /// Whether a character has wrapped to the next row since this was last asked.
     pub fn take_autowrapped(&mut self) -> bool {
         std::mem::take(&mut self.autowrapped)
+    }
+
+    /// The character and count of a repeat that was read and not carried out. Only a model
+    /// made `without_content` leaves them, for its owner to write out as characters.
+    pub fn take_repeat(&mut self) -> Option<(char, usize)> {
+        self.repeat.take()
+    }
+
+    /// Where a comparison with a terminal says nothing. Rows count from a scroll region
+    /// that the cursor is outside of, a state only restoring the cursor gets to, where
+    /// terminals do not agree on what moves it. Or there is a scroll region and no telling
+    /// whether the cursor is inside it.
+    #[cfg(all(test, feature = "ghostty"))]
+    pub fn off_the_map(&self) -> bool {
+        let inside = (self.top..=self.bottom).contains(&self.row);
+        self.origin && !inside || !self.anchored && !self.region_is_full()
+    }
+
+    /// How many times the content has been forgotten.
+    #[cfg(all(test, feature = "ghostty"))]
+    pub fn forgotten(&self) -> usize {
+        self.forgotten
     }
 
     /// Take note whenever something is drawn in column `edge` or further right.
@@ -449,6 +493,10 @@ impl Screen {
 
     /// Forget all content; positions stay as they are.
     fn fog(&mut self) {
+        #[cfg(all(test, feature = "ghostty"))]
+        {
+            self.forgotten += 1;
+        }
         if self.blind {
             return;
         }
@@ -691,6 +739,8 @@ impl Screen {
         }
         if width == 2 && self.col == self.cols - 1 {
             if !self.autowrap || self.cols < 2 {
+                // Not drawn, but still the character that a repeat goes by.
+                self.last_char = Some(c);
                 return;
             }
             let (row, col) = (self.row, self.col);
@@ -734,7 +784,8 @@ impl Screen {
         self.col += width;
         if self.col >= self.cols {
             self.col = self.cols - 1;
-            self.wrap_pending = self.autowrap;
+            // Noted even with wrapping off: it counts if wrapping is on by the next character.
+            self.wrap_pending = true;
         }
     }
 
@@ -774,7 +825,8 @@ impl Screen {
             self.col += count;
             if self.col >= self.cols {
                 self.col = self.cols - 1;
-                self.wrap_pending = self.autowrap;
+                // Noted even with wrapping off: it counts if wrapping is on by the next character.
+            self.wrap_pending = true;
             }
             run = &run[count..];
             if run.is_empty() {
@@ -846,9 +898,13 @@ impl Screen {
     }
 
     fn reverse_index(&mut self) {
-        self.wrap_pending = false;
         if self.lost_in_region() {
+            self.wrap_pending = false;
             return;
+        }
+        // Scrolling leaves a pending wrap as it is; moving up calls it off.
+        if self.row != self.top {
+            self.wrap_pending = false;
         }
         if self.row == self.top {
             if self.anchored {
@@ -909,13 +965,25 @@ impl Screen {
     }
 
     fn save_cursor(&mut self) {
-        self.saved[self.alt as usize] = Saved { row: self.row, col: self.col, pen: self.pen, anchored: self.anchored };
+        self.saved[self.alt as usize] = Saved {
+            row: self.row,
+            col: self.col,
+            pen: self.pen,
+            anchored: self.anchored,
+            wrap_pending: self.wrap_pending,
+            origin: self.origin,
+            graphics: self.graphics,
+            shifted: self.shifted,
+        };
     }
 
     fn restore_cursor(&mut self) {
         let saved = self.saved[self.alt as usize];
-        self.wrap_pending = false;
         self.col = saved.col.min(self.cols - 1);
+        self.wrap_pending = saved.wrap_pending && self.col == self.cols - 1;
+        self.origin = saved.origin;
+        self.graphics = saved.graphics;
+        self.shifted = saved.shifted;
         self.set_pen(saved.pen);
         if !(saved.anchored && self.anchored) {
             self.fog();
@@ -924,21 +992,34 @@ impl Screen {
         self.row = saved.row.min(self.rows - 1);
     }
 
-    fn switch_screen(&mut self, to_alt: bool, with_cursor: bool) {
-        if to_alt == self.alt {
-            return;
-        }
+    /// The three ways to the alternate screen. Mode 47 only switches. Mode 1047 clears the
+    /// alternate screen on the way out. Mode 1049 saves the cursor and clears the alternate
+    /// screen on the way in, even when that is where it already is, and restores the cursor
+    /// on the way out, whichever screen it was on.
+    fn switch_screen(&mut self, to_alt: bool, mode: u16) {
+        let erase_all = |screen: &mut Screen| {
+            for row in 0..screen.rows {
+                screen.erase(row, 0, screen.cols);
+            }
+        };
         if to_alt {
-            if with_cursor {
+            if mode == 1049 {
                 self.save_cursor();
+                if self.alt {
+                    // Clearing the screen the cursor is on calls off its wrap, here as below.
+                    self.wrap_pending = false;
+                }
+                self.alt = true;
+                erase_all(self);
             }
             self.alt = true;
-            for row in 0..self.rows {
-                self.erase(row, 0, self.cols);
-            }
         } else {
+            if mode == 1047 && self.alt {
+                erase_all(self);
+                self.wrap_pending = false;
+            }
             self.alt = false;
-            if with_cursor {
+            if mode == 1049 {
                 self.restore_cursor();
             }
         }
@@ -1056,43 +1137,58 @@ impl Screen {
                 self.wrap_pending = false;
             }
             (0 | b'?', 0, b'J') => match arg(0, 0) {
+                // Erasing, like inserting and deleting below, calls off a pending wrap: the
+                // cursor is in the last column, which is erased with the rest.
                 0 => {
+                    self.wrap_pending = false;
                     self.erase(row, col, cols);
                     for r in row + 1..rows {
                         self.erase(r, 0, cols);
                     }
                 }
                 1 => {
+                    self.wrap_pending = false;
                     for r in 0..row {
                         self.erase(r, 0, cols);
                     }
                     self.erase(row, 0, col + 1);
                 }
                 2 => {
+                    self.wrap_pending = false;
                     for r in 0..rows {
                         self.erase(r, 0, cols);
                     }
                 }
                 _ => {}
             },
-            (0 | b'?', 0, b'K') => match arg(0, 0) {
-                0 => self.erase(row, col, cols),
-                1 => self.erase(row, 0, col + 1),
-                2 => self.erase(row, 0, cols),
-                _ => {}
-            },
+            (0 | b'?', 0, b'K') => {
+                let (from, to) = match arg(0, 0) {
+                    0 => (col, cols),
+                    1 => (0, col + 1),
+                    2 => (0, cols),
+                    _ => (0, 0),
+                };
+                if to > 0 {
+                    self.wrap_pending = false;
+                    self.erase(row, from, to);
+                }
+            }
             (0, 0, b'L' | b'M') => {
-                self.wrap_pending = false;
+                // Outside the scroll region nothing happens, not even the carriage return.
+                let inside = (self.top..=self.bottom).contains(&row);
                 if !self.anchored {
                     self.fog();
-                } else if (self.top..=self.bottom).contains(&row) {
+                } else if inside {
                     if fin == b'L' {
                         self.scroll_down(row, self.bottom, arg(0, 1));
                     } else {
                         self.scroll_up(row, self.bottom, arg(0, 1));
                     }
                 }
-                self.col = 0;
+                if inside || !self.anchored {
+                    self.wrap_pending = false;
+                    self.col = 0;
+                }
             }
             (0, 0, b'S') => {
                 if self.anchored {
@@ -1108,15 +1204,22 @@ impl Screen {
                     self.fog();
                 }
             }
-            (0, 0, b'P' | b'@') if self.blind => {}
+            (0, 0, b'P' | b'@') if self.blind => self.wrap_pending = false,
             (0, 0, b'P') => {
+                self.wrap_pending = false;
                 let count = arg(0, 1).min(cols - col);
                 let cells = &mut self.line_mut(row).cells;
+                if cells[col].width == 0 && col > 0 {
+                    // Starting in the middle of a wide character, which goes whole.
+                    cells[col - 1] = BLANK;
+                    cells[col] = BLANK;
+                }
                 cells.drain(col..col + count);
                 cells.resize(cols, BLANK);
                 repair_wide(cells);
             }
             (0, 0, b'@') => {
+                self.wrap_pending = false;
                 let count = arg(0, 1).min(cols - col);
                 let line = self.line_mut(row);
                 line.used = (line.used + count).min(cols);
@@ -1128,11 +1231,20 @@ impl Screen {
                 repair_wide(cells);
                 self.note_spill(row);
             }
-            (0, 0, b'X') => self.erase(row, col, col + arg(0, 1)),
+            (0, 0, b'X') => {
+                self.wrap_pending = false;
+                self.erase(row, col, col + arg(0, 1));
+            }
             (0, 0, b'b') => {
                 if let Some(c) = self.last_char {
-                    for _ in 0..arg(0, 1).min(rows * cols) {
-                        self.print(c);
+                    let count = arg(0, 1).min(rows * cols);
+                    // Not in the line-drawing set, where the character is not what was sent.
+                    if self.blind && !self.graphics[self.shifted as usize] {
+                        self.repeat = Some((c, count));
+                    } else {
+                        for _ in 0..count {
+                            self.print(c);
+                        }
                     }
                 }
             }
@@ -1179,7 +1291,7 @@ impl Screen {
                 self.shifted = false;
                 self.top = 0;
                 self.bottom = rows - 1;
-                self.saved[self.alt as usize] = Saved { row: 0, col: 0, pen: Pen::default(), anchored: true };
+                self.saved[self.alt as usize] = Saved::home(true);
             }
             (0, b' ', b'q') | (0, b'$', b'p') | (0, b'"', b'q' | b'p') => {}
             _ => self.lose_track(),
@@ -1199,7 +1311,7 @@ impl Screen {
             }
             7 => self.autowrap = on,
             69 => self.margins = on,
-            47 | 1047 => self.switch_screen(on, false),
+            47 | 1047 | 1049 => self.switch_screen(on, mode),
             1048 => {
                 if on {
                     self.save_cursor()
@@ -1207,7 +1319,6 @@ impl Screen {
                     self.restore_cursor()
                 }
             }
-            1049 => self.switch_screen(on, true),
             2026 => self.sync_since = on.then(Instant::now),
             3 => self.lose_track(),
             _ => {
@@ -1417,8 +1528,169 @@ pub mod tests {
             }
             // vt100 reports a cursor waiting to wrap as one column past the edge.
             let (row, col) = theirs.screen().cursor_position();
-            let ours_at = (ours.row, ours.col + ours.wrap_pending as usize);
+            let ours_at = (ours.row, ours.column());
             assert_eq!(ours_at, (row as usize, col as usize), "cursor differs after step {n}");
+        }
+        #[cfg(feature = "ghostty")]
+        assert_matches_ghostty(steps, rows, cols);
+    }
+
+    /// The pen as Ghostty would describe it.
+    #[cfg(feature = "ghostty")]
+    fn style_of(pen: Pen) -> ghostty_vt::style::Style {
+        use ghostty_vt::style::{PaletteIndex, RgbColor, StyleColor, Underline};
+        let color = |color: Color| match color {
+            Color::Default => StyleColor::None,
+            Color::Basic(n) | Color::Indexed(n) => StyleColor::Palette(PaletteIndex(n)),
+            Color::Rgb(r, g, b) => StyleColor::Rgb(RgbColor { r, g, b }),
+        };
+        ghostty_vt::style::Style {
+            fg_color: color(pen.fg),
+            bg_color: color(pen.bg),
+            underline_color: color(pen.ul),
+            bold: pen.flags & BOLD != 0,
+            italic: pen.flags & ITALIC != 0,
+            faint: pen.flags & DIM != 0,
+            blink: pen.flags & BLINK != 0,
+            inverse: pen.flags & INVERSE != 0,
+            invisible: pen.flags & HIDDEN != 0,
+            strikethrough: pen.flags & STRIKE != 0,
+            overline: pen.flags & OVERLINE != 0,
+            underline: [Underline::None, Underline::Single, Underline::Double, Underline::Curly, Underline::Dotted, Underline::Dashed]
+                [pen.underline as usize],
+        }
+    }
+
+    /// Our model must show what Ghostty's terminal shows: the same characters in the same
+    /// cells, drawn in the same style, and the cursor in the same place.
+    #[cfg(feature = "ghostty")]
+    pub fn assert_same_as_ghostty(ours: &Screen, theirs: &crate::ghostty::Ghostty, at: &str) {
+        let (rows, cols) = theirs.size();
+        for row in 0..rows {
+            assert_eq!(text(ours, row), theirs.text(row), "row {row}: {at}");
+            for col in 0..cols {
+                let (mine, shown) = (ours.line(row).cells[col], theirs.cell(row, col));
+                assert_eq!(mine.width, shown.width, "width at row {row} column {col}: {at}");
+                if shown.written {
+                    assert_eq!(style_of(ours.pen_at(mine.pen)), shown.style, "style at row {row} column {col}: {at}");
+                }
+            }
+        }
+        assert_eq!((ours.row, ours.column()), theirs.cursor(), "cursor: {at}");
+    }
+
+    #[cfg(feature = "ghostty")]
+    pub fn assert_matches_ghostty<S: AsRef<[u8]>>(steps: &[S], rows: usize, cols: usize) {
+        let mut ours = anchored(rows, cols);
+        let mut theirs = crate::ghostty::Ghostty::new(rows, cols);
+        let forgotten = ours.forgotten;
+        for (n, step) in steps.iter().enumerate() {
+            ours.feed(step.as_ref());
+            theirs.feed(step.as_ref());
+            if !ours.anchored || ours.forgotten > forgotten || ours.off_the_map() {
+                // Something the model does not know: it says so rather than guess, and
+                // there is nothing to compare until both start again. The same for a
+                // cursor restored to outside the scroll region that its rows count from,
+                // where terminals go different ways.
+                ours = anchored(rows, cols);
+                theirs = crate::ghostty::Ghostty::new(rows, cols);
+                continue;
+            }
+            assert_same_as_ghostty(&ours, &theirs, &format!("after step {n} ({:?})", String::from_utf8_lossy(step.as_ref())));
+        }
+    }
+
+    /// A long jumble of text and controls, the same for the same seed.
+    #[cfg(feature = "ghostty")]
+    pub fn jumble(seed: u64, len: usize) -> Vec<u8> {
+        jumble_with(seed, len, &[])
+    }
+
+    /// The same, with `more` among the pieces it is made of.
+    pub fn jumble_with(seed: u64, len: usize, more: &[&str]) -> Vec<u8> {
+        let mut state = seed;
+        let mut next = move |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let pieces: &[&str] = &[
+            "\r", "\n", "\r\n", "\x08", "\t", " ", "hello", "The quick brown fox jumps over the lazy dog", "\u{d55c}\u{ae00}",
+            "a\u{0301}", "\u{1f600}", "\x1b[K", "\x1b[1K", "\x1b[2K", "\x1b[J", "\x1b[2J", "\x1b[m", "\x1b[1;31;44m", "\x1b[38;5;196m",
+            "\x1b[48;2;1;2;3m", "\x1b[32m", "\x1b[104m", "\x1b[@", "\x1b[2P", "\x1b[5X", "\x1b[L", "\x1b[M", "\x1b7", "\x1b8", "\x1bM",
+            "\x1b[?7l", "\x1b[?7h", "\x1b[?1049h", "\x1b[?1049l", "\x1b[?47h", "\x1b[?47l", "\x1b[?1047h", "\x1b[?1047l", "\x1b[?1048h", "\x1b[?1048l", "\x1b[3;8r", "\x1b[r", "\x1b[3b", "\x1b]0;title\x07",
+            "\x1b]8;;http://x.example/\x1b\\link\x1b]8;;\x1b\\", "\x1b[?25l", "\x1b[?25h", "\x1b[?2026h", "\x1b[6n", "\x1b[A", "\x1b[3B",
+            "\x1b[10C", "\x1b[C", "\x1b[4D", "\x1b[G", "\x1b[H", "\x1b[;5H", "\x1b[99999999999999999999G", "\x1b[?6h",
+            "\x1b[?6l", "\x1b]2;cut\x18", "\x1b[>4;2m", "\x1b[1;40H", "\x1b[1;41H", "\x1b[1;2H",
+        ];
+        let pieces = [pieces, more].concat();
+        let mut out = Vec::new();
+        while out.len() < len {
+            match next(8) {
+                0 => out.extend(format!("\x1b[{};{}H", next(14), next(45)).bytes()),
+                1 => out.extend(format!("\x1b[{}G", next(45)).bytes()),
+                2 => out.extend((0..1 + next(60)).map(|_| b'a' + next(26) as u8)),
+                3 => out.extend("\u{ac00}".repeat(1 + next(30) as usize).bytes()),
+                _ => out.extend(pieces[next(pieces.len() as u64) as usize].bytes()),
+            }
+        }
+        out
+    }
+
+    #[test]
+    #[cfg(feature = "ghostty")]
+    fn ghostty_agrees_where_the_vt100_crate_differs_from_terminals() {
+        // Backspace with a wrap pending, the last column with wrapping off, the cursor on
+        // entering and leaving the alternate screen, and insert mode.
+        assert_matches_ghostty(&["0123456789\x08x", "\r\nabcdefghij\x08\x08yz"], 4, 10);
+        assert_matches_ghostty(&["\x1b[?7l0123456789abc", "\x1b[?7h!\r\nnext"], 4, 10);
+        assert_matches_ghostty(&["ab\r\ncd", "\x1b[?1049h", "x", "\x1b[?1049l", "y"], 4, 10);
+        assert_matches_ghostty(&["abcdef\x1b[1;3H\x1b[4hXY", "\x1b[4l12", "\x1b[2;1H\u{d55c}\u{ae00}\x1b[2;2H\x1b[4hz"], 4, 10);
+        assert_matches_ghostty(&["\x1b[1;9H\u{d55c}\x1b[1;10H\u{ae00}", "\x1b[3;1H\u{d55c}\u{ae00}\u{d55c}\x1b[3;2Hab"], 4, 10);
+        // Deleting from the middle of a wide character, and a repeat of one that was not drawn.
+        assert_matches_ghostty(&["\u{d55c}\u{ae00}\u{d55c}\x1b[1;2H\x1b[2P", "\x1b[2;1H\u{d55c}\u{ae00}\u{d55c}\u{ae00}\x1b[2;4H\x1b[2P"], 4, 10);
+        assert_matches_ghostty(&["\x1b[?7lab\x1b[1;10H\u{d55c}", "\x1b[2b", "\x1b[?7h\x1b[2b"], 4, 10);
+        // The three ways to the alternate screen: what is still there on coming back.
+        assert_matches_ghostty(&["one\x1b[?47h", "two\x1b[?47l", "\x1b[?47h", "\x1b[?1047l", "\x1b[?1047h", "three\x1b[?47l\x1b[?1047h"], 4, 10);
+        assert_matches_ghostty(&["one\x1b[?1049h", "two\x1b[?1049h", "three\x1b[?47l", "\x1b[?47h", "\x1b[?1049l", "\x1b[?1049l"], 4, 10);
+        // Lines inserted outside the scroll region: nothing moves, the cursor included.
+        assert_matches_ghostty(&["\x1b[2;3r\x1b[4;5Hab", "\x1b[L", "c", "\x1b[2;5H\x1b[Ld"], 4, 10);
+    }
+
+    #[test]
+    #[cfg(feature = "ghostty")]
+    fn ghostty_agrees_on_what_is_done_with_a_wrap_pending() {
+        let done = [
+            "\x1b[K", "\x1b[1K", "\x1b[2K", "\x1b[J", "\x1b[1J", "\x1b[2J", "\x1b[X", "\x1b[P", "\x1b[@", "\x1b[m", "\x1b[A", "\x1b[B", "\x1b[C",
+            "\x1b[D", "\t", "\x1b7\x1b8", "\x1b[s\x1b[u", "\x1b[?25l", "\x1b[4h", "\x1b[L", "\x1b[M", "\x1b[S", "\x1b[T", "\x1b[2b", "\x1b[?6l",
+            "\x1b[1;4r", "\x1b]0;t\x07", "\x1b[?7h", "\x1bM", "\x1b[H\x1b[9G0\x1bM", "\x1b[d", "\x1b[2d", "a\u{301}", "\x1b[?47h", "\x1b[?1047h",
+            "\x1b[?1047h\x1b[?1047l", "\x1b[?1049h", "\x1b[?1049h\x1b[?1049h", "\x1b[?1049h\x1b[?1049l", "\x1b[?1049l",
+        ];
+        for done in done {
+            assert_matches_ghostty(&["\r\n0123456789".to_string(), done.to_string(), "x".to_string()], 4, 10);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ghostty")]
+    fn ghostty_agrees_on_anything() {
+        for seed in 1..=48 {
+            let stream = jumble(seed, 6000);
+            let steps: Vec<&[u8]> = stream.chunks(40).collect();
+            assert_matches_ghostty(&steps, 12, 40);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ghostty")]
+    fn ghostty_agrees_on_replayed_captures() {
+        let Ok(dir) = std::env::var("PTYOPT_CAPTURES") else { return };
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) == Some("raw") {
+                let bytes = std::fs::read(&path).unwrap();
+                let steps: Vec<&[u8]> = bytes.chunks(97).collect();
+                assert_matches_ghostty(&steps, 50, 80);
+            }
         }
     }
 

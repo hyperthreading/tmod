@@ -4,9 +4,16 @@ version = "0.1.0"
 edition = "2021"
 description = "Run a terminal program with its width capped at a fixed number of columns"
 
+[features]
+# Check the screen model and the centering against Ghostty's own terminal emulation
+# (libghostty-vt) in the tests. No part of the program uses it. The build downloads the
+# library: on macOS the official prebuilt one, elsewhere its source, which takes Zig.
+ghostty = ["dep:ghostty-vt"]
+
 [dependencies]
 libc = "0.2"
 unicode-width = "0.2"
+ghostty-vt = { version = "0.9", optional = true, default-features = false }
 
 [dev-dependencies]
 vt100 = "0.15"
