@@ -24,7 +24,9 @@
 //! * rectangular area operations, which name columns without moving the cursor.
 
 use crate::screen::Screen;
+use std::io::Write;
 use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthChar;
 
 /// A cursor position request the terminal has not answered after this long never will be.
 const REPORT_WAIT: Duration = Duration::from_secs(3);
@@ -44,6 +46,31 @@ pub struct Center {
     asked_at: Instant,
 }
 
+/// The length of the control character or `CSI` sequence `bytes` starts with, if it is
+/// all there and has nothing unusual inside it; otherwise 0.
+fn whole_piece(bytes: &[u8]) -> usize {
+    match bytes {
+        [0x00..=0x1a | 0x1c..=0x1f | 0x7f, ..] => 1,
+        [0x1b, b'[', rest @ ..] => {
+            let body = rest.iter().position(|b| !(0x20..=0x3f).contains(b)).unwrap_or(rest.len());
+            match rest.get(body) {
+                Some(0x40..=0x7e) => body + 3,
+                _ => 0,
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Move the terminal's cursor to a column (0-based) of its row.
+fn send_column(col: usize, outer: &mut Screen, out: &mut Vec<u8>) {
+    let mut buf = [0u8; 32];
+    let mut rest = &mut buf[..];
+    let _ = write!(rest, "\x1b[{}G", col + 1);
+    let used = 32 - rest.len();
+    send(&buf[..used], outer, out);
+}
+
 /// Append to the terminal's stream, keeping the model of the terminal up to date.
 fn send(bytes: &[u8], outer: &mut Screen, out: &mut Vec<u8>) {
     out.extend_from_slice(bytes);
@@ -53,7 +80,7 @@ fn send(bytes: &[u8], outer: &mut Screen, out: &mut Vec<u8>) {
 impl Center {
     pub fn new(rows: usize, width: usize, left: usize) -> Center {
         Center {
-            inner: Screen::new(rows, width),
+            inner: Screen::without_content(rows, width),
             left,
             width: width.max(1),
             held: Vec::new(),
@@ -127,7 +154,31 @@ impl Center {
 
     /// Translate what the program wrote into what the terminal should get.
     pub fn feed(&mut self, bytes: &[u8], outer: &mut Screen, out: &mut Vec<u8>) {
-        for &byte in bytes {
+        let mut at = 0;
+        while at < bytes.len() {
+            // Most of what a program writes is text that stays on its row, and such a
+            // stretch comes out the same sent whole as sent a character at a time.
+            if !self.moved && self.inner.at_rest() && self.in_step(outer) {
+                let run = self.plain_run(&bytes[at..]);
+                if run > 0 {
+                    self.pass_text(&bytes[at..at + run], outer, out);
+                    at += run;
+                    continue;
+                }
+            }
+            // A whole control sequence, which is nearly all of them, needs no putting together.
+            if self.held.is_empty() && self.inner.at_rest() {
+                let len = whole_piece(&bytes[at..]);
+                if len > 0 {
+                    let piece = &bytes[at..at + len];
+                    self.inner.feed(piece);
+                    self.pass(piece, outer, out);
+                    at += len;
+                    continue;
+                }
+            }
+            let byte = bytes[at];
+            at += 1;
             self.held.push(byte);
             self.inner.feed(&[byte]);
             if self.inner.in_string() {
@@ -141,6 +192,67 @@ impl Center {
                 self.held.clear();
             }
         }
+    }
+
+    /// Whether the terminal's cursor is where the program's is, as it is after every `pin`.
+    /// Text is only sent on in bulk from there; from anywhere else it goes a character
+    /// at a time, and the first one puts the cursor right.
+    fn in_step(&self, outer: &Screen) -> bool {
+        self.left == 0 || outer.column() == self.left + self.inner.column()
+    }
+
+    /// How many of the leading bytes are whole characters that fit on the cursor's row
+    /// without reaching past the program's right edge. Anything that needs a closer look
+    /// (a control, a character of uncertain width, one cut off by the end of `bytes`)
+    /// ends the run.
+    fn plain_run(&self, bytes: &[u8]) -> usize {
+        // With no margin nothing is rewritten, and where the text wraps is `inner`'s business.
+        let mut room = if self.left == 0 { usize::MAX } else { self.width.saturating_sub(self.inner.column()) };
+        let mut at = 0;
+        while at < bytes.len() && room > 0 {
+            let first = bytes[at];
+            if (0x20..=0x7e).contains(&first) {
+                at += 1;
+                room -= 1;
+                continue;
+            }
+            let len = match first {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => break,
+            };
+            let Some(c) = bytes.get(at..at + len).and_then(|b| std::str::from_utf8(b).ok()).and_then(|s| s.chars().next())
+            else {
+                break;
+            };
+            match c.width() {
+                Some(width @ 1..=2) if width <= room => {
+                    at += len;
+                    room -= width;
+                }
+                _ => break,
+            }
+        }
+        at
+    }
+
+    /// Send on text found by `plain_run`.
+    fn pass_text(&mut self, run: &[u8], outer: &mut Screen, out: &mut Vec<u8>) {
+        self.inner.feed(run);
+        if self.left == 0 {
+            // A wrap seen here must not be acted on once there is a margin.
+            self.inner.take_autowrapped();
+            outer.watch_past(usize::MAX);
+            send(run, outer, out);
+            return;
+        }
+        outer.watch_past(self.left + self.width);
+        send(run, outer, out);
+        if let Some(row) = outer.take_spill() {
+            self.wipe_margin(row, outer, out);
+        }
+        self.pin(outer, out);
     }
 
     /// Send on one complete character or control sequence, which `inner` has already read.
@@ -167,7 +279,8 @@ impl Center {
             _ => {
                 if wrapped {
                     // The program's terminal would have wrapped; the real one has room to spare.
-                    send(format!("\n\x1b[{}G", self.left + 1).as_bytes(), outer, out);
+                    send(b"\n", outer, out);
+                    send_column(self.left, outer, out);
                 }
                 send(piece, outer, out);
             }
@@ -204,7 +317,7 @@ impl Center {
     pub fn pin(&mut self, outer: &mut Screen, out: &mut Vec<u8>) {
         let want = self.left + self.inner.column();
         if outer.column() != want {
-            send(format!("\x1b[{}G", want + 1).as_bytes(), outer, out);
+            send_column(want, outer, out);
         }
     }
 
@@ -333,6 +446,18 @@ mod tests {
             assert_same_picture(steps, chunk);
         }
         assert_eq!(centered(steps, 1).concat(), centered(steps, usize::MAX).concat());
+    }
+
+    #[test]
+    fn text_is_put_right_from_wherever_the_cursor_is() {
+        // Nothing has put the terminal's cursor at the margin yet: the first character
+        // lands where the cursor happens to be, and the rest must not follow it there.
+        let mut center = Center::new(ROWS, WIDTH, LEFT);
+        let mut outer = Screen::new(ROWS, REAL);
+        outer.set_cursor(0, 0);
+        let mut out = Vec::new();
+        center.feed(b"abc", &mut outer, &mut out);
+        assert_eq!(String::from_utf8_lossy(&out), format!("a\x1b[{}Gbc", LEFT + 2));
     }
 
     #[test]
@@ -515,6 +640,58 @@ mod tests {
         assert_eq!(center.reports_due(), 1);
         center.reports_answered(5);
         assert_eq!(center.reports_due(), 0);
+    }
+
+    /// How fast output gets through: `cargo test --release throughput -- --ignored --nocapture`.
+    /// With `PTYOPT_CAPTURES=dir`, recorded output of real programs is measured too.
+    #[test]
+    #[ignore]
+    fn throughput() {
+        let (rows, width, real) = (50usize, 100usize, 200usize);
+        let left = (real - width) / 2;
+        let mut loads: Vec<(String, Vec<u8>)> = vec![
+            ("colored words".into(), "\x1b[32mhello world\x1b[0m ".repeat(5).into_bytes()),
+            ("plain text".into(), "The quick brown fox jumps over the lazy dog, again and again. ".repeat(2).into_bytes()),
+            ("korean text".into(), "\u{d55c}\u{ae00} \u{bb38}\u{c7a5}\u{c744} \u{acc4}\u{c18d} \u{cd9c}\u{b825}\u{d569}\u{b2c8}\u{b2e4}. ".repeat(4).into_bytes()),
+        ];
+        for (_, line) in &mut loads {
+            line.extend_from_slice(b"\r\n");
+            *line = line.repeat(8 * 1024 * 1024 / line.len());
+        }
+        if let Ok(dir) = std::env::var("PTYOPT_CAPTURES") {
+            let mut all = Vec::new();
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().and_then(|e| e.to_str()) == Some("raw") {
+                    all.extend(std::fs::read(&path).unwrap());
+                }
+            }
+            let times = 8 * 1024 * 1024 / all.len().max(1);
+            loads.push(("recorded programs".into(), all.repeat(times)));
+        }
+        println!("{:18} {:>12} {:>12} {:>12}", "MB/s", "model only", "centered", "no margin");
+        for (name, bytes) in &loads {
+            let rate = |elapsed: std::time::Duration| bytes.len() as f64 / 1e6 / elapsed.as_secs_f64();
+            let start = Instant::now();
+            let mut outer = Screen::new(rows, real);
+            for piece in bytes.chunks(16 * 1024) {
+                outer.feed(piece);
+            }
+            let model = rate(start.elapsed());
+            let mut rates = Vec::new();
+            for left in [left, 0] {
+                let start = Instant::now();
+                let mut center = Center::new(rows, width, left);
+                let mut outer = Screen::new(rows, if left == 0 { width } else { real });
+                let mut out = Vec::new();
+                for piece in bytes.chunks(16 * 1024) {
+                    out.clear();
+                    center.feed(piece, &mut outer, &mut out);
+                }
+                rates.push(rate(start.elapsed()));
+            }
+            println!("{name:18} {model:12.1} {:12.1} {:12.1}", rates[0], rates[1]);
+        }
     }
 
     /// Replay recorded output of real programs (`PTYOPT_CAPTURES=dir`, files `*.raw` recorded

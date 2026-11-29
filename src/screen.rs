@@ -146,6 +146,54 @@ enum State {
     StrEsc,
 }
 
+/// The numeric parameters of a control sequence, kept without allocating:
+/// `1;38:2::9:8:7` is two parameters, the second with sub-parameters.
+struct Params {
+    values: [u16; 64],
+    /// Where each parameter's values end in `values`.
+    ends: [u8; 32],
+    count: usize,
+}
+
+impl Params {
+    fn parse(body: &[u8]) -> Params {
+        let mut params = Params { values: [0; 64], ends: [0; 32], count: 0 };
+        let mut used = 0;
+        for param in body.split(|&b| b == b';') {
+            if params.count == params.ends.len() {
+                break;
+            }
+            for digits in param.split(|&b| b == b':') {
+                if used == params.values.len() {
+                    break;
+                }
+                params.values[used] =
+                    digits.iter().fold(0u16, |n, &d| n.saturating_mul(10).saturating_add((d as u16).saturating_sub(48)));
+                used += 1;
+            }
+            params.ends[params.count] = used as u8;
+            params.count += 1;
+        }
+        params
+    }
+
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    fn get(&self, index: usize) -> Option<&[u16]> {
+        if index >= self.count {
+            return None;
+        }
+        let start = if index == 0 { 0 } else { self.ends[index - 1] as usize };
+        Some(&self.values[start..self.ends[index] as usize])
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[u16]> {
+        (0..self.count).filter_map(|index| self.get(index))
+    }
+}
+
 pub struct Screen {
     rows: usize,
     cols: usize,
@@ -179,6 +227,8 @@ pub struct Screen {
     autowrapped: bool,
     /// Mouse reporting modes the program has switched on, one bit each (see `mouse_bit`).
     mouse: u8,
+    /// Only the cursor and modes are followed, not what is on the screen (see `without_content`).
+    blind: bool,
     /// Nothing is meant to be drawn from this column on (see `watch_past`).
     edge: usize,
     /// A row where something was drawn at or past `edge` since this was last asked.
@@ -229,6 +279,7 @@ impl Screen {
             cpr_queries: 0,
             autowrapped: false,
             mouse: 0,
+            blind: false,
             edge: usize::MAX,
             spilled: None,
             state: State::Ground,
@@ -240,6 +291,12 @@ impl Screen {
             string: Vec::new(),
             string_kind: 0,
         }
+    }
+
+    /// A model that follows the cursor and the modes but not what is drawn, for when
+    /// only the cursor is wanted. `line` on it shows nothing.
+    pub fn without_content(rows: usize, cols: usize) -> Screen {
+        Screen { blind: true, ..Screen::new(rows, cols) }
     }
 
     /// Tell the model where the terminal's cursor really is (0-based).
@@ -367,6 +424,9 @@ impl Screen {
 
     /// Forget all content; positions stay as they are.
     fn fog(&mut self) {
+        if self.blind {
+            return;
+        }
         for grid in &mut self.grids {
             for row in grid.iter_mut() {
                 row.cells.fill(BLANK);
@@ -430,7 +490,13 @@ impl Screen {
                         match b {
                             0x1b => self.state = State::Esc,
                             0x00..=0x1f | 0x7f => self.execute(b),
-                            0x20..=0x7e => self.print(b as char),
+                            0x20..=0x7e => {
+                                let run = bytes[i..].iter().position(|b| !(0x20..=0x7e).contains(b));
+                                let end = i + run.unwrap_or(bytes.len() - i);
+                                self.print_ascii(&bytes[i..end]);
+                                i = end;
+                                continue;
+                            }
                             0xc2..=0xdf => self.start_utf8(b, 2),
                             0xe0..=0xef => self.start_utf8(b, 3),
                             0xf0..=0xf4 => self.start_utf8(b, 4),
@@ -598,31 +664,38 @@ impl Screen {
                 return;
             }
             let (row, col) = (self.row, self.col);
-            self.line_mut(row).cells[col] = BLANK;
+            let cells = &mut self.line_mut(row).cells;
+            cells[col] = BLANK;
+            repair_around(cells, col, col + 1);
             self.col = 0;
             self.index();
             self.autowrapped = true;
         }
 
         let (row, col, cols) = (self.row, self.col, self.cols);
-        let cell = Cell { ch: c, width: width as u8, pen: self.pen_id, link: if self.app_link { APP_LINK } else { 0 } };
-        let insert = self.insert;
-        let cells = &mut self.line_mut(row).cells;
-        if insert {
-            for _ in 0..width {
-                cells.insert(col, BLANK);
+        if !self.blind {
+            let cell = Cell { ch: c, width: width as u8, pen: self.pen_id, link: if self.app_link { APP_LINK } else { 0 } };
+            let insert = self.insert;
+            let cells = &mut self.line_mut(row).cells;
+            if insert {
+                for _ in 0..width {
+                    cells.insert(col, BLANK);
+                }
+                cells.truncate(cols);
             }
-            cells.truncate(cols);
-        }
-        cells[col] = cell;
-        if width == 2 {
-            cells[col + 1] = Cell { ch: ' ', width: 0, ..cell };
-        }
-        repair_wide(cells);
-        if insert {
-            self.note_spill(row);
-        } else if col + width > self.edge {
-            self.spilled = Some(row);
+            cells[col] = cell;
+            if width == 2 {
+                cells[col + 1] = Cell { ch: ' ', width: 0, ..cell };
+            }
+            if insert {
+                repair_wide(cells);
+                self.note_spill(row);
+            } else {
+                repair_around(cells, col, col + width);
+                if col + width > self.edge {
+                    self.spilled = Some(row);
+                }
+            }
         }
 
         self.last_char = Some(c);
@@ -633,7 +706,53 @@ impl Screen {
         }
     }
 
+    /// A run of printable ASCII: the same as `print` for each, without the per-character work.
+    fn print_ascii(&mut self, run: &[u8]) {
+        if self.insert || self.graphics[self.shifted as usize] {
+            for &b in run {
+                self.print(b as char);
+            }
+            return;
+        }
+        let mut run = run;
+        while let Some(&last) = run.last() {
+            if self.wrap_pending {
+                self.wrap_pending = false;
+                if self.autowrap {
+                    self.col = 0;
+                    self.index();
+                    self.autowrapped = true;
+                }
+            }
+            let (row, col) = (self.row, self.col);
+            let count = run.len().min(self.cols - col);
+            if !self.blind {
+                let (pen, link) = (self.pen_id, if self.app_link { APP_LINK } else { 0 });
+                let cells = &mut self.line_mut(row).cells;
+                for (cell, &b) in cells[col..col + count].iter_mut().zip(run) {
+                    *cell = Cell { ch: b as char, width: 1, pen, link };
+                }
+                repair_around(cells, col, col + count);
+                if col + count > self.edge {
+                    self.spilled = Some(row);
+                }
+            }
+            self.col += count;
+            if self.col >= self.cols {
+                self.col = self.cols - 1;
+                self.wrap_pending = self.autowrap;
+            }
+            run = &run[count..];
+            if run.is_empty() {
+                self.last_char = Some(last as char);
+            }
+        }
+    }
+
     fn erase(&mut self, row: usize, from: usize, to: usize) {
+        if self.blind {
+            return;
+        }
         let cols = self.cols;
         let line = self.line_mut(row);
         let to = to.min(cols);
@@ -641,30 +760,36 @@ impl Screen {
             return;
         }
         line.cells[from..to].fill(BLANK);
-        repair_wide(&mut line.cells);
+        repair_around(&mut line.cells, from, to);
         if from == 0 && to == cols {
             line.tainted = false;
         }
     }
 
     fn scroll_up(&mut self, top: usize, bottom: usize, count: usize) {
+        if self.blind {
+            return;
+        }
         let count = count.min(bottom + 1 - top);
-        let cols = self.cols;
         let region = &mut self.grids[self.alt as usize][top..=bottom];
         region.rotate_left(count);
         let len = region.len();
         for row in &mut region[len - count..] {
-            *row = Row { cells: vec![BLANK; cols], tainted: false };
+            row.cells.fill(BLANK);
+            row.tainted = false;
         }
     }
 
     fn scroll_down(&mut self, top: usize, bottom: usize, count: usize) {
+        if self.blind {
+            return;
+        }
         let count = count.min(bottom + 1 - top);
-        let cols = self.cols;
         let region = &mut self.grids[self.alt as usize][top..=bottom];
         region.rotate_right(count);
         for row in &mut region[..count] {
-            *row = Row { cells: vec![BLANK; cols], tainted: false };
+            row.cells.fill(BLANK);
+            row.tainted = false;
         }
     }
 
@@ -784,7 +909,20 @@ impl Screen {
     }
 
     fn set_pen(&mut self, pen: Pen) {
+        if pen == self.pen {
+            return;
+        }
         self.pen = pen;
+        if self.blind {
+            return;
+        }
+        // A program uses a handful of pens over and over: looking through the latest
+        // ones is quicker than hashing.
+        let recent = self.pens.len().saturating_sub(8);
+        if let Some(found) = self.pens[recent..].iter().position(|known| *known == pen) {
+            self.pen_id = (recent + found) as u32;
+            return;
+        }
         self.pen_id = match self.pen_ids.get(&pen) {
             Some(id) => *id,
             None => {
@@ -828,21 +966,12 @@ impl Screen {
     }
 
     fn csi_dispatch(&mut self, fin: u8) {
-        let raw = std::mem::take(&mut self.params);
+        let mut raw = std::mem::take(&mut self.params);
         let (private, body) = match raw.first() {
             Some(&b) if (0x3c..=0x3f).contains(&b) => (b, &raw[1..]),
             _ => (0, &raw[..]),
         };
-        let params: Vec<Vec<u16>> = body
-            .split(|&b| b == b';')
-            .map(|p| {
-                p.split(|&b| b == b':')
-                    .map(|digits| {
-                        digits.iter().fold(0u16, |n, &d| n.saturating_mul(10).saturating_add((d as u16).saturating_sub(48)))
-                    })
-                    .collect()
-            })
-            .collect();
+        let params = Params::parse(body);
         let arg = |i: usize, default: usize| match params.get(i).and_then(|p| p.first()) {
             Some(&v) if v != 0 => v as usize,
             _ => default,
@@ -938,6 +1067,7 @@ impl Screen {
                     self.fog();
                 }
             }
+            (0, 0, b'P' | b'@') if self.blind => {}
             (0, 0, b'P') => {
                 let count = arg(0, 1).min(cols - col);
                 let cells = &mut self.line_mut(row).cells;
@@ -989,7 +1119,7 @@ impl Screen {
             (0, 0, b'g') => self.custom_tabs = true,
             (0, 0, b'c' | b't' | b'q' | b'i' | b'x' | b's' | b'u' | b'T') => {}
             (b'?', 0, b'h' | b'l') => {
-                for p in &params {
+                for p in params.iter() {
                     self.private_mode(p.first().copied().unwrap_or(0), fin == b'h');
                 }
             }
@@ -1012,6 +1142,9 @@ impl Screen {
             _ => self.lose_track(),
         }
         self.inter.clear();
+        // Hand the buffer back for the next sequence rather than allocating one each time.
+        raw.clear();
+        self.params = raw;
     }
 
     fn private_mode(&mut self, mode: u16, on: bool) {
@@ -1042,11 +1175,11 @@ impl Screen {
         }
     }
 
-    fn sgr(&mut self, params: &[Vec<u16>]) {
+    fn sgr(&mut self, params: &Params) {
         let mut pen = self.pen;
         let mut i = 0;
         while i < params.len() {
-            let p = &params[i];
+            let p = params.get(i).unwrap_or(&[]);
             let code = p.first().copied().unwrap_or(0);
             match code {
                 0 => pen = Pen::default(),
@@ -1077,19 +1210,25 @@ impl Screen {
                 100..=107 => pen.bg = Color::Basic((code - 100 + 8) as u8),
                 38 | 48 | 58 => {
                     // Either "38:2::r:g:b" in one parameter or "38;2;r;g;b" spread over several.
-                    let spec: Vec<u16> = if p.len() > 1 {
-                        p[1..].to_vec()
+                    let mut spread = [0u16; 4];
+                    let spec: &[u16] = if p.len() > 1 {
+                        &p[1..]
                     } else {
-                        let rest: Vec<u16> = params[i + 1..].iter().map(|q| q.first().copied().unwrap_or(0)).collect();
-                        let used = match rest.first() {
-                            Some(5) => 2,
-                            Some(2) => 4,
-                            _ => rest.len(),
+                        let first = |index: usize| params.get(index).and_then(|q| q.first()).copied().unwrap_or(0);
+                        let following = params.len() - (i + 1);
+                        // An unknown kind of color swallows the rest, as terminals do.
+                        let (used, kept) = match first(i + 1) {
+                            5 if following > 0 => (2.min(following), 2.min(following)),
+                            2 if following > 0 => (4.min(following), 4.min(following)),
+                            _ => (following, 0),
                         };
-                        i += used.min(rest.len());
-                        rest[..used.min(rest.len())].to_vec()
+                        for (k, slot) in spread.iter_mut().enumerate().take(kept) {
+                            *slot = first(i + 1 + k);
+                        }
+                        i += used;
+                        &spread[..kept]
                     };
-                    let color = match spec.as_slice() {
+                    let color = match spec {
                         [5, n, ..] => Some(Color::Indexed(*n as u8)),
                         [2, r, g, b] => Some(Color::Rgb(*r as u8, *g as u8, *b as u8)),
                         [2, _, r, g, b, ..] => Some(Color::Rgb(*r as u8, *g as u8, *b as u8)),
@@ -1160,6 +1299,17 @@ fn is_width_risky(c: char) -> bool {
         | '\u{1f3fb}'..='\u{1f3ff}'  // skin tone modifiers
         | '\u{e0000}'..='\u{e0fff}'  // tags and more variation selectors
     )
+}
+
+/// After the cells `from..to` were overwritten: blank the half of a wide character
+/// left just outside them. What `repair_wide` does, for when only that range changed.
+fn repair_around(cells: &mut [Cell], from: usize, to: usize) {
+    if from > 0 && cells[from - 1].width == 2 && cells[from].width != 0 {
+        cells[from - 1] = BLANK;
+    }
+    if to < cells.len() && cells[to].width == 0 && cells[to - 1].width != 2 {
+        cells[to] = BLANK;
+    }
 }
 
 /// Blank out any half of a wide character that lost its other half.
@@ -1332,6 +1482,37 @@ pub mod tests {
         let mut screen = anchored(10, 40);
         screen.feed(b"\x1b[5;1Hhello\x1b[1;1;2;2;3;3$v");
         assert_eq!((screen.cursor().0, screen.anchored, text(&screen, 4)), (0, false, "".into()));
+    }
+
+    #[test]
+    fn half_a_wide_character_is_never_left_behind() {
+        // A wide character in the last two columns, then another that does not fit in
+        // the last one: that column is blanked for the wrap, taking the first with it.
+        let mut screen = anchored(4, 10);
+        screen.feed("\x1b[1;9H\u{d55c}\x1b[1;10H\u{ae00}".as_bytes());
+        assert_eq!(text(&screen, 0), "");
+        assert_eq!(text(&screen, 1), "\u{ae00}");
+        // Overwriting either half with ordinary text removes the other.
+        screen.feed("\x1b[3;1H\u{d55c}\u{ae00}\u{d55c}\x1b[3;2Hab".as_bytes());
+        assert_eq!(text(&screen, 2), " ab \u{d55c}");
+    }
+
+    #[test]
+    fn text_reads_the_same_whole_or_a_byte_at_a_time() {
+        let stream = "plain words that run past the edge of a narrow screen, \u{d55c}\u{ae00}\u{c774} \u{c11e}\u{c778} \u{bb38}\u{c7a5}\r\n\
+            \x1b[32mgreen\x1b[0m \x1b[?7lno wrapping here, so the last column is written over and over\x1b[?7h\r\n\
+            \x1b[4hinserted\x1b[4l\x1b[2;3Hover\x1b(0lqqk\x1b(B done";
+        let mut whole = anchored(8, 20);
+        whole.feed(stream.as_bytes());
+        let mut split = anchored(8, 20);
+        for byte in stream.as_bytes() {
+            split.feed(&[*byte]);
+        }
+        assert_eq!(whole.cursor(), split.cursor());
+        assert_eq!(whole.column(), split.column());
+        for row in 0..8 {
+            assert!(whole.line(row).cells == split.line(row).cells, "row {row}: {:?} / {:?}", text(&whole, row), text(&split, row));
+        }
     }
 
     #[test]

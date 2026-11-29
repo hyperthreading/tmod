@@ -113,3 +113,9 @@ cargo build --release && python3 tests/e2e.py
 ```bash
 PTYOPT_CAPTURES=/path/to/captures cargo test replayed -- --nocapture
 ```
+
+출력을 처리하는 속도(MB/s)는 다음으로 잽니다. `PTYOPT_CAPTURES`를 주면 녹화본도 함께 잽니다.
+
+```bash
+cargo test --release throughput -- --ignored --nocapture
+```
