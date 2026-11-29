@@ -1,4 +1,4 @@
-//! ptyopt: run a terminal program with its width capped at N columns.
+//! tmod: run a terminal program with its width capped at N columns.
 //!
 //! The child runs on its own pty whose reported width is min(N, real width).
 //! Bytes are relayed untouched in both directions, so the outer terminal still
@@ -25,6 +25,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 const DEFAULT_COLS: u16 = 100;
+/// The width that `--reader` asks for.
+const READER_COLS: u16 = 100;
 /// Stop reading the keyboard while this much input is still waiting for the child.
 const INPUT_QUEUE_LIMIT: usize = 1 << 20;
 /// Output must be quiet this long before wrapped URLs are re-linked.
@@ -43,16 +45,19 @@ const PTY_BLOCK: usize = 1024;
 const OUTPUT_HOLD: Duration = Duration::from_millis(1);
 
 const USAGE: &str = "\
-Usage: ptyopt [-c COLS] [--center] [--] COMMAND [ARGS...]
+Usage: tmod [-r] [-c COLS] [--center] [--] COMMAND [ARGS...]
 
 Run COMMAND with the terminal width capped at COLS columns. Output is passed
 through unchanged, so links and text selection behave as they do without it.
 A URL that COMMAND breaks across rows is made clickable as one link.
 
 Options:
-  -c, --cols COLS   Maximum width in columns (default: $PTYOPT_COLS, else 100)
+  -r, --reader      For reading: 100 columns, in the middle of the terminal.
+                    The same as --cols 100 --center; a --cols given as well
+                    sets the width.
+  -c, --cols COLS   Maximum width in columns (default: $TMOD_COLS, else 100)
       --center      Draw COMMAND in the middle of the terminal instead of at the
-                    left edge (also: PTYOPT_CENTER=1). Cursor positions in the
+                    left edge (also: TMOD_CENTER=1). Cursor positions in the
                     output are rewritten to do this.
       --no-links    Do not re-link URLs broken across rows
   -h, --help        Show this help
@@ -103,7 +108,8 @@ fn parse_args() -> Options {
     let mut args = std::env::args_os().skip(1).peekable();
     let mut cols: Option<String> = None;
     let mut links = true;
-    let mut center = std::env::var_os("PTYOPT_CENTER").is_some_and(|v| !v.is_empty() && v != "0");
+    let mut reader = false;
+    let mut center = std::env::var_os("TMOD_CENTER").is_some_and(|v| !v.is_empty() && v != "0");
 
     while let Some(arg) = args.peek() {
         let Some(s) = arg.to_str() else { break };
@@ -113,7 +119,7 @@ fn parse_args() -> Options {
                 std::process::exit(0);
             }
             "-V" | "--version" => {
-                println!("ptyopt {}", env!("CARGO_PKG_VERSION"));
+                println!("tmod {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             "--" => {
@@ -125,6 +131,11 @@ fn parse_args() -> Options {
                 args.next();
             }
             "--center" => {
+                center = true;
+                args.next();
+            }
+            "-r" | "--reader" => {
+                reader = true;
                 center = true;
                 args.next();
             }
@@ -146,7 +157,9 @@ fn parse_args() -> Options {
         }
     }
 
-    let cols = match cols.or_else(|| std::env::var("PTYOPT_COLS").ok()) {
+    // The reader's width is its own, whatever the environment says; one asked for by name wins.
+    let cols = cols.or_else(|| reader.then(|| READER_COLS.to_string()));
+    let cols = match cols.or_else(|| std::env::var("TMOD_COLS").ok()) {
         Some(v) => match v.trim().parse::<u16>() {
             Ok(n) if n > 0 => n,
             _ => die(&format!("invalid column count '{v}'")),
@@ -163,7 +176,7 @@ fn parse_args() -> Options {
 }
 
 fn die(msg: &str) -> ! {
-    eprintln!("ptyopt: {msg}");
+    eprintln!("tmod: {msg}");
     std::process::exit(2);
 }
 
@@ -177,7 +190,7 @@ fn exec(argv: &[CString]) -> ! {
         libc::execvp(ptrs[0], ptrs.as_ptr());
     }
     let err = std::io::Error::last_os_error();
-    eprintln!("ptyopt: cannot run '{}': {err}", argv[0].to_string_lossy());
+    eprintln!("tmod: cannot run '{}': {err}", argv[0].to_string_lossy());
     let code = if err.raw_os_error() == Some(libc::ENOENT) { 127 } else { 126 };
     unsafe { libc::_exit(code) }
 }

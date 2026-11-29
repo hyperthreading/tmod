@@ -764,7 +764,7 @@ mod tests {
     #[test]
     #[cfg(feature = "ghostty")]
     fn replayed_captures_look_the_same_centered_in_ghostty() {
-        let Ok(dir) = std::env::var("PTYOPT_CAPTURES") else { return };
+        let Ok(dir) = std::env::var("TMOD_CAPTURES") else { return };
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().and_then(|e| e.to_str()) != Some("raw") {
@@ -980,7 +980,7 @@ mod tests {
     }
 
     /// How fast output gets through: `cargo test --release throughput -- --ignored --nocapture`.
-    /// With `PTYOPT_CAPTURES=dir`, recorded output of real programs is measured too, and
+    /// With `TMOD_CAPTURES=dir`, recorded output of real programs is measured too, and
     /// with `--features ghostty`, how fast Ghostty's terminal reads the same.
     #[test]
     #[ignore]
@@ -996,7 +996,7 @@ mod tests {
             line.extend_from_slice(b"\r\n");
             *line = line.repeat(8 * 1024 * 1024 / line.len());
         }
-        if let Ok(dir) = std::env::var("PTYOPT_CAPTURES") {
+        if let Ok(dir) = std::env::var("TMOD_CAPTURES") {
             let mut all = Vec::new();
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -1054,12 +1054,12 @@ mod tests {
         }
     }
 
-    /// Replay recorded output of real programs (`PTYOPT_CAPTURES=dir`, files `*.raw` recorded
+    /// Replay recorded output of real programs (`TMOD_CAPTURES=dir`, files `*.raw` recorded
     /// with the width capped at 80) and check that a 200 column terminal sent our output shows
     /// what an 80 column one shows for the program's own.
     #[test]
     fn replayed_captures_look_the_same_centered() {
-        let Ok(dir) = std::env::var("PTYOPT_CAPTURES") else { return };
+        let Ok(dir) = std::env::var("TMOD_CAPTURES") else { return };
         let (rows, width, real) = (50usize, 80usize, 200usize);
         let left = (real - width) / 2;
         for entry in std::fs::read_dir(dir).unwrap() {

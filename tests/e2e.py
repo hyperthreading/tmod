@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end checks: run ptyopt inside a pty we control and watch both sides.
+"""End-to-end checks: run tmod inside a pty we control and watch both sides.
 
     cargo build --release && python3 tests/e2e.py
 """
@@ -14,11 +14,11 @@ import sys
 import termios
 import time
 
-BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "target", "release", "ptyopt")
+BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "target", "release", "tmod")
 
 
 class Term:
-    """A fake terminal: a pty of a given size with ptyopt running on it."""
+    """A fake terminal: a pty of a given size with tmod running on it."""
 
     def __init__(self, args, cols=200, rows=50, cursor_reply=None):
         # cursor_reply: what to answer when asked where the cursor is, as a terminal would.
@@ -71,7 +71,7 @@ class Term:
             pid, status = os.waitpid(self.pid, os.WNOHANG)
             if pid:
                 return os.waitstatus_to_exitcode(status)
-        raise AssertionError(f"ptyopt did not exit; got {self.out!r}")
+        raise AssertionError(f"tmod did not exit; got {self.out!r}")
 
 
 def py(code):
@@ -95,17 +95,17 @@ def test_narrow_terminal_is_left_alone():
 
 def test_env_default_and_option_forms():
     for args, env, want in [
-        ([], {"PTYOPT_COLS": "72"}, b"size=72x"),
-        (["--cols=90"], {"PTYOPT_COLS": "72"}, b"size=90x"),
+        ([], {"TMOD_COLS": "72"}, b"size=72x"),
+        (["--cols=90"], {"TMOD_COLS": "72"}, b"size=90x"),
         (["-c95", "--"], {}, b"size=95x"),
         ([], {}, b"size=100x"),
     ]:
-        os.environ.pop("PTYOPT_COLS", None)
+        os.environ.pop("TMOD_COLS", None)
         os.environ.update(env)
         t = Term([*args, *py(SIZE)])
         assert t.wait() == 0
         assert want in t.out, (args, env, t.out)
-    os.environ.pop("PTYOPT_COLS", None)
+    os.environ.pop("TMOD_COLS", None)
 
 
 def test_resize_is_forwarded():
@@ -163,7 +163,7 @@ def test_input_reaches_child_and_size_reports_are_capped():
 
 
 def test_terminal_modes_are_restored():
-    # Read the modes through the master: macOS revokes the slave when ptyopt exits.
+    # Read the modes through the master: macOS revokes the slave when tmod exits.
     t = Term(["-c", "80", "sh", "-c", "echo up; read x"])
     t.read_until(b"up")
     assert not termios.tcgetattr(t.master)[3] & termios.ICANON, "terminal not raw while running"
@@ -213,7 +213,7 @@ def test_suspend_and_resume():
         pid, status = os.waitpid(t.pid, os.WUNTRACED | os.WNOHANG)
         if pid and os.WIFSTOPPED(status):
             break
-        assert time.time() < deadline, "ptyopt did not stop with its child"
+        assert time.time() < deadline, "tmod did not stop with its child"
         time.sleep(0.02)
     assert termios.tcgetattr(t.master)[3] & termios.ICANON, "terminal not handed back while stopped"
     os.kill(t.pid, signal.SIGCONT)
@@ -238,7 +238,7 @@ def test_wrapped_url_becomes_one_link():
         t = Term(["-c", "80", *py(PRINT_WRAPPED)], cursor_reply=reply)
         assert t.wait() == 0
         pieces = -(-len(LONG_URL) // 80)
-        opened = t.out.count(b"\x1b]8;id=ptyopt2;" + LONG_URL.encode() + b"\x1b\\")
+        opened = t.out.count(b"\x1b]8;id=tmod2;" + LONG_URL.encode() + b"\x1b\\")
         assert opened == pieces, (reply, opened, pieces, t.out)
         assert t.out.count(b"\x1b]8;;\x1b\\") == pieces
         # The pieces are redrawn in place: up to the first row, and back down again.
@@ -250,7 +250,7 @@ def test_wrapped_url_is_linked_when_centered():
     assert t.wait() == 0
     pieces = -(-len(LONG_URL) // 80)
     # Each piece is redrawn where it was put: 60 columns in.
-    opened = t.out.count(b"\x1b[61G\x1b]8;id=ptyopt2;" + LONG_URL.encode() + b"\x1b\\")
+    opened = t.out.count(b"\x1b[61G\x1b]8;id=tmod2;" + LONG_URL.encode() + b"\x1b\\")
     assert opened == pieces, (opened, pieces, t.out)
 
 
@@ -282,7 +282,7 @@ def test_cursor_reply_never_reaches_the_child():
     assert t.wait() == 0
     assert b"b'abc!'" in t.out, t.out
 
-    # Answered only after ptyopt stopped waiting and started the child.
+    # Answered only after tmod stopped waiting and started the child.
     t = Term(["-c", "80", *py(READ_UNTIL_BANG)])
     t.read_until(b"ready")
     t.send(b"\x1b[7;3R")
@@ -292,12 +292,28 @@ def test_cursor_reply_never_reaches_the_child():
     assert b"b'x!'" in t.out, t.out
 
 
+def test_reader_is_a_hundred_columns_in_the_middle():
+    code = SIZE + "; import sys; sys.stdout.write('ab\\r'); sys.stdout.flush()"
+    for args, env, cols, column in [
+        (["-r"], {}, 100, 51),
+        (["--reader"], {"TMOD_COLS": "72"}, 100, 51),
+        (["-r", "-c", "80"], {}, 80, 61),
+        (["-c", "80", "-r"], {}, 80, 61),
+    ]:
+        os.environ.update(env)
+        t = Term(["--no-links", *args, *py(code)], cursor_reply=b"\x1b[1;1R")
+        os.environ.pop("TMOD_COLS", None)
+        assert t.wait() == 0
+        assert b"size=%dx" % cols in t.out, (args, env, t.out)
+        assert b"\x1b[%dG" % column in t.out, (args, env, t.out)
+
+
 def test_center_draws_in_the_middle():
     code = "import sys; sys.stdout.write('ab\\rcd\\x1b[5;10Hx\\x1b[999;999Hy\\r'); sys.stdout.flush()"
-    for args, env in ((["--center"], {}), ([], {"PTYOPT_CENTER": "1"})):
+    for args, env in ((["--center"], {}), ([], {"TMOD_CENTER": "1"})):
         os.environ.update(env)
         t = Term(["-c", "80", "--no-links", *args, *py(code)], cursor_reply=b"\x1b[1;1R")
-        os.environ.pop("PTYOPT_CENTER", None)
+        os.environ.pop("TMOD_CENTER", None)
         assert t.wait() == 0
         # 200 columns, 80 used: 60 spare on each side. The last \r is ours: the program ended
         # at the start of a line, so the shell starts at the start of one too.

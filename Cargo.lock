@@ -521,16 +521,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ptyopt"
-version = "0.1.0"
-dependencies = [
- "ghostty-vt",
- "libc",
- "unicode-width 0.2.3",
- "vt100",
-]
-
-[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -748,6 +738,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tmod"
+version = "0.1.0"
+dependencies = [
+ "ghostty-vt",
+ "libc",
+ "unicode-width 0.2.3",
+ "vt100",
 ]
 
 [[package]]

@@ -1785,7 +1785,7 @@ pub mod tests {
     #[test]
     #[cfg(feature = "ghostty")]
     fn ghostty_agrees_on_replayed_captures() {
-        let Ok(dir) = std::env::var("PTYOPT_CAPTURES") else { return };
+        let Ok(dir) = std::env::var("TMOD_CAPTURES") else { return };
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().and_then(|e| e.to_str()) == Some("raw") {

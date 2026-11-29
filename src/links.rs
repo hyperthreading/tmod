@@ -104,7 +104,7 @@ impl Linker {
             out.extend_from_slice(format!("\x1b[{}G", start + 1).as_bytes());
             if id >= FIRST_ID {
                 let uri = encode(&self.urls[(id - FIRST_ID) as usize]);
-                out.extend_from_slice(format!("\x1b]8;id=ptyopt{id};{uri}\x1b\\").as_bytes());
+                out.extend_from_slice(format!("\x1b]8;id=tmod{id};{uri}\x1b\\").as_bytes());
             }
             let mut pen = None;
             for col in start..end {
@@ -430,7 +430,7 @@ mod tests {
         let mut linker = Linker::default();
         let patch = String::from_utf8(linker.patch(&mut screen, WIDTH)).unwrap();
 
-        let open = format!("\x1b]8;id=ptyopt2;{LONG}\x1b\\");
+        let open = format!("\x1b]8;id=tmod2;{LONG}\x1b\\");
         let expected = format!(
             "\x1b[?2026h\x1b[4A\x1b[1G{open}\x1b[0;1;34m{}\x1b]8;;\x1b\\\x1b[1B\x1b[1G{open}\x1b[0;1;34m{}\x1b]8;;\x1b\\\
              \x1b[1B\x1b[1G{open}\x1b[0;1;34m{}\x1b]8;;\x1b\\\x1b[2B\x1b[3G\x1b[0;32m\x1b[?2026l",
@@ -492,14 +492,14 @@ mod tests {
         assert_eq!(text(&model, 0), "Title");
     }
 
-    /// Replay recorded output of real programs (`PTYOPT_CAPTURES=dir`, files `*.raw`
+    /// Replay recorded output of real programs (`TMOD_CAPTURES=dir`, files `*.raw`
     /// recorded in a 200x50 terminal capped at 80) and check, after every read-sized
     /// piece, that an independent emulator shows the same screen with and without our
     /// patches. Patching after every piece is far more often than happens live. Some
     /// runs start without knowing the cursor row, and some resize the terminal midway.
     #[test]
     fn replayed_captures_look_the_same_with_patches() {
-        let Ok(dir) = std::env::var("PTYOPT_CAPTURES") else { return };
+        let Ok(dir) = std::env::var("TMOD_CAPTURES") else { return };
         let (rows, cols, width) = (50, 200, 80);
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -562,7 +562,7 @@ mod tests {
                     );
                     assert_eq!(plain.screen().cursor_position(), patched.screen().cursor_position(), "cursor: {at}");
                 }
-                if std::env::var("PTYOPT_DUMP").is_ok() && chunk == 4096 {
+                if std::env::var("TMOD_DUMP").is_ok() && chunk == 4096 {
                     for (row, line) in plain.screen().rows(0, cols as u16).enumerate() {
                         if !line.trim().is_empty() {
                             println!("{row:3} |{}", line.trim_end());

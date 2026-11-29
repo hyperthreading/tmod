@@ -1,5 +1,5 @@
 //! Show what a terminal of the given size would display after receiving the
-//! bytes on stdin, using the vt100 crate. For checking that ptyopt's output
+//! bytes on stdin, using the vt100 crate. For checking that tmod's output
 //! draws the same screen as the program's own output:
 //!
 //!     cargo run --example render -- 50 200 < recorded-output
