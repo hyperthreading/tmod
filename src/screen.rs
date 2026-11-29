@@ -569,15 +569,23 @@ impl Screen {
                                 i = end;
                                 continue;
                             }
-                            0xc2..=0xf4 => match leading_char(&bytes[i..]) {
-                                // All of it is here, as it nearly always is.
-                                Some((c, len)) => {
-                                    self.print(c);
-                                    i += len;
+                            0xc2..=0xf4 => {
+                                // Korean, Japanese and Chinese text, with the ASCII in between.
+                                let text = if (0xe3..=0xed).contains(&b) { self.print_text(&bytes[i..]) } else { 0 };
+                                if text > 0 {
+                                    i += text;
                                     continue;
                                 }
-                                None => self.start_utf8(b, 2 + (b >= 0xe0) as usize + (b >= 0xf0) as usize),
-                            },
+                                match leading_char(&bytes[i..]) {
+                                    // All of it is here, as it nearly always is.
+                                    Some((c, len)) => {
+                                        self.print(c);
+                                        i += len;
+                                        continue;
+                                    }
+                                    None => self.start_utf8(b, 2 + (b >= 0xe0) as usize + (b >= 0xf0) as usize),
+                                }
+                            }
                             _ => self.print('\u{fffd}'),
                         }
                     }
@@ -826,13 +834,94 @@ impl Screen {
             if self.col >= self.cols {
                 self.col = self.cols - 1;
                 // Noted even with wrapping off: it counts if wrapping is on by the next character.
-            self.wrap_pending = true;
+                self.wrap_pending = true;
             }
             run = &run[count..];
             if run.is_empty() {
                 self.last_char = Some(last as char);
             }
         }
+    }
+
+    /// Text that starts with a `plainly_wide` character, as far as it goes on in those and
+    /// in printable ASCII: Korean, Japanese or Chinese, with its spaces and punctuation.
+    /// The same as `print` for each character, a row's worth at a time. Returns how many
+    /// bytes that was: none in the modes where a character is not simply written where the
+    /// cursor is.
+    fn print_text(&mut self, bytes: &[u8]) -> usize {
+        if self.insert || self.graphics[self.shifted as usize] {
+            return 0;
+        }
+        let cols = self.cols;
+        let printable = |b: &u8| (0x20..=0x7e).contains(b);
+        let mut at = 0;
+        let mut last = None;
+        loop {
+            let (c, len, width) = match bytes.get(at) {
+                Some(&b @ 0x20..=0x7e) => (b as char, 1, 1),
+                Some(0xe3..=0xed) => match plainly_wide(&bytes[at..]) {
+                    Some(c) => (c, 3, 2),
+                    None => break,
+                },
+                _ => break,
+            };
+            if self.wrap_pending || self.col + width > cols {
+                // At the edge: whether to wrap, and what becomes of the last column, is `print`'s to say.
+                self.print(c);
+                at += len;
+                last = None;
+                continue;
+            }
+            // What fits on the row from here, in one go.
+            let (row, col) = (self.row, self.col);
+            let mut to = col;
+            let (pen, link, edge, blind) = (self.pen_id, if self.app_link { APP_LINK } else { 0 }, self.edge, self.blind);
+            let line = &mut self.grids[self.alt as usize][row];
+            loop {
+                match bytes.get(at) {
+                    Some(0x20..=0x7e) if to < cols => {
+                        let most = &bytes[at..(at + cols - to).min(bytes.len())];
+                        let run = most.iter().position(|b| !printable(b)).unwrap_or(most.len());
+                        if !blind {
+                            for (cell, &b) in line.cells[to..to + run].iter_mut().zip(most) {
+                                *cell = Cell { ch: b as char, width: 1, pen, link };
+                            }
+                        }
+                        last = Some(most[run - 1] as char);
+                        at += run;
+                        to += run;
+                    }
+                    Some(0xe3..=0xed) if to + 2 <= cols => {
+                        let Some(c) = plainly_wide(&bytes[at..]) else { break };
+                        if !blind {
+                            line.cells[to] = Cell { ch: c, width: 2, pen, link };
+                            line.cells[to + 1] = Cell { ch: ' ', width: 0, pen, link };
+                        }
+                        last = Some(c);
+                        at += 3;
+                        to += 2;
+                    }
+                    _ => break,
+                }
+            }
+            if !blind {
+                line.used = line.used.max(to);
+                repair_around(&mut line.cells, col, to);
+                if to > edge {
+                    self.spilled = Some(row);
+                }
+            }
+            self.col = to;
+            if self.col >= cols {
+                self.col = cols - 1;
+                // Noted even with wrapping off: it counts if wrapping is on by the next character.
+                self.wrap_pending = true;
+            }
+        }
+        if last.is_some() {
+            self.last_char = last;
+        }
+        at
     }
 
     fn erase(&mut self, row: usize, from: usize, to: usize) {
@@ -1455,6 +1544,19 @@ pub fn leading_char(bytes: &[u8]) -> Option<(char, usize)> {
     Some((char::from_u32(code)?, len))
 }
 
+/// The character `bytes` starts with, if it is one that every terminal draws two columns
+/// wide and nothing else is to be said about: a Hangul syllable, a kana letter or a Chinese
+/// character. That is nearly all of the wide text there is, told without looking anything up.
+#[inline]
+pub fn plainly_wide(bytes: &[u8]) -> Option<char> {
+    let &[first @ 0xe3..=0xed, second @ 0x80..=0xbf, third @ 0x80..=0xbf, ..] = bytes else { return None };
+    let code = (first as u32 & 0x0f) << 12 | (second as u32 & 0x3f) << 6 | (third as u32 & 0x3f);
+    match code {
+        0x3041..=0x3096 | 0x30a1..=0x30fa | 0x4e00..=0x9fff | 0xac00..=0xd7a3 => char::from_u32(code),
+        _ => None,
+    }
+}
+
 fn mouse_bit(mode: u16) -> Option<u8> {
     [9, 1000, 1002, 1003, 1005, 1006, 1015, 1016].iter().position(|&m| m == mode).map(|i| 1 << i)
 }
@@ -1828,6 +1930,25 @@ pub mod tests {
         // Overwriting either half with ordinary text removes the other.
         screen.feed("\x1b[3;1H\u{d55c}\u{ae00}\u{d55c}\x1b[3;2Hab".as_bytes());
         assert_eq!(text(&screen, 2), " ab \u{d55c}");
+    }
+
+    #[test]
+    fn plainly_wide_characters_are_wide_and_nothing_else() {
+        for c in ('\u{3000}'..='\u{ffff}').chain(['a', '\u{e9}', '\u{2500}', '\u{1f600}']) {
+            let mut bytes = [0; 4];
+            let quick = plainly_wide(c.encode_utf8(&mut bytes).as_bytes());
+            assert!(quick.is_none() || quick == Some(c) && c.width() == Some(2) && !is_width_risky(c), "{c:?}");
+        }
+        assert_eq!(plainly_wide("\u{d55c}\u{ae00}".as_bytes()), Some('\u{d55c}'));
+        // Cut short, or not a character at all.
+        assert_eq!(plainly_wide(&"\u{d55c}".as_bytes()[..2]), None);
+        assert_eq!(plainly_wide(b"\xed\xa0\x80"), None);
+        // A run of them: across the edge and over what was there.
+        let run = "\u{d55c}\u{ae00}\u{3042}\u{4e2d}".repeat(4);
+        assert_matches_vt100(&[run.as_str(), "\x1b[1;2H", &run[..9], "\x1b[2;4Hab\x1b[2;2H", &run[..6], "\x1b[3;10H", &run[..12]], 5, 11);
+        // With wrapping off, inserted, and repeated (where the vt100 crate goes its own way).
+        #[cfg(feature = "ghostty")]
+        assert_matches_ghostty(&["\x1b[?7l", run.as_str(), "\x1b[3b\x1b[?7h", &run[..6], "\x1b[4h\x1b[1;2H", &run[..9], "\x1b[4l\x1b[3b"], 5, 11);
     }
 
     #[test]

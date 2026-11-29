@@ -23,7 +23,7 @@
 //!   that wide would have dropped: they are erased as soon as the model shows them there;
 //! * rectangular area operations, which name columns without moving the cursor.
 
-use crate::screen::{leading_char, Screen};
+use crate::screen::{leading_char, plainly_wide, Screen};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthChar;
 
@@ -341,6 +341,10 @@ impl Center {
                         _ => break,
                     }
                     at += len;
+                }
+                0xe3..=0xed if room >= 2 && plainly_wide(&bytes[at..]).is_some() => {
+                    at += 3;
+                    room -= 2;
                 }
                 0xc2..=0xf4 => {
                     let Some((c, len)) = leading_char(&bytes[at..]) else { break };
