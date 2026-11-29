@@ -111,12 +111,23 @@ Rex는 프로그램이 알려 준 "나를 다시 시작하는 명령"(OSC 7577, 
 Rex는 규칙으로 허용된 명령만 스스로 다시 실행합니다. 기본 규칙은 `claude --resume <id>` 같은 명령만 알기 때문에, tmod로 감싼 명령은 Rex 설정(`init.lua`)에 규칙을 더해야 합니다.
 
 ```lua
-rex.set("resume.trust.tmod", {
+rex.set("resume.trust.tmod-claude", {
   command = { "tmod", "-r", "claude", "--resume", rex.match.uuid },
+  flags = {
+    ["-r"] = "drop",
+    ["--model"] = { "keep", values = 1 },
+    ["--dangerously-skip-permissions"] = "keep",
+  },
 })
 ```
 
-규칙이 없으면 기록은 남지만 Rex가 믿지 않는 명령(`no_rule`)으로 표시합니다. `claude` 뒤에 `--model` 같은 옵션을 붙여 쓰면 그 옵션도 명령에 들어가므로 규칙에 `flags`를 적어야 합니다([Resume rules](https://www.superlogical.com/rex/docs/customize/resume-rules.md)).
+규칙이 없으면 기록은 남지만 Rex가 믿지 않는 명령(`no_rule`)으로 표시합니다. 규칙을 쓸 때 알아 둘 점([Resume rules](https://www.superlogical.com/rex/docs/customize/resume-rules.md)):
+
+- `flags`에는 `claude`에 붙여 쓰는 옵션을 적습니다. `"keep"`인 옵션은 다시 시작할 때 따라오고, 적지 않은 옵션으로 시작한 세션은 되살아나지 않습니다. Rex의 기본 `claude` 규칙이 아는 옵션은 `rex config check --json`에서 볼 수 있습니다.
+- tmod의 `-r`도 `flags`에 값 없는 `"drop"`으로 적어야 합니다. 명령에 이미 들어 있으므로 다시 붙이지 않는다는 뜻입니다. 기본 `claude` 규칙처럼 값을 받는 `-r`로 적으면 `claude`라는 단어를 그 값으로 읽습니다.
+- `--reader`나 `-c 80 --center`로 실행한 것은 명령이 달라 이 규칙에 맞지 않습니다. 쓰는 형태마다 `command`에 적고(예: `{ "tmod", { "-r", "--reader" }, "claude", … }`), 그 옵션도 `flags`에 `"drop"`으로 적습니다.
+
+지금 재시작 명령을 보고하는 것은 Claude Code뿐입니다(Rex가 설치한 hook이 보냅니다). `codex`와 `agy`는 보고하지 않으므로 tmod로 감싸든 아니든 기록이 생기지 않습니다.
 
 프로그램 상태 보고(OSC 7501)는 양쪽으로 그대로 지나갑니다. 다만 Rex는 그 탭의 프로그램을 COMMAND가 아니라 `tmod`로 봅니다.
 
