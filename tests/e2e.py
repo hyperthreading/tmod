@@ -305,6 +305,21 @@ def test_center_draws_in_the_middle():
         assert t.out == want, t.out
 
 
+def test_center_sends_the_end_of_a_burst_at_once():
+    # While output pours out it is passed on in pty-sized pieces, and what is left over
+    # waits for the next piece. When no next piece comes it must follow by itself, not
+    # when the program next writes something. 51200 bytes are read in whole pieces.
+    code = "import sys, time; sys.stdout.buffer.write(b'x' * 51200); sys.stdout.flush(); time.sleep(3)"
+    t = Term(["-c", "80", "--center", "--no-links", *py(code)], cursor_reply=b"\x1b[1;1R")
+    deadline = time.time() + 2
+    while t.out.count(b"x") < 51200:
+        left = deadline - time.time()
+        arrived = t.out.count(b"x")
+        assert left > 0 and select.select([t.master], [], [], left)[0], f"only {arrived} of 51200 arrived"
+        t._read()
+    assert t.wait() == 0
+
+
 def test_center_leaves_a_narrow_terminal_alone():
     payload = b"ab\rcd\x1b[5;10Hx\x1b[44m\x1b[K\t\x08z" + b"w" * 100
     code = f"import sys; sys.stdout.buffer.write({payload!r}); sys.stdout.flush()"

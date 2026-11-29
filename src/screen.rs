@@ -121,6 +121,9 @@ const BLANK: Cell = Cell { ch: ' ', width: 1, pen: 0, link: 0 };
 #[derive(Clone, Debug)]
 pub struct Row {
     pub cells: Vec<Cell>,
+    /// Every cell from this one on is blank, which saves clearing what is already clear.
+    /// Not necessarily the first such cell.
+    used: usize,
     /// A character whose width terminals disagree on was drawn here, so the
     /// columns of everything on the row are uncertain.
     pub tainted: bool,
@@ -194,6 +197,18 @@ impl Params {
     }
 }
 
+impl Row {
+    fn blank(cols: usize) -> Row {
+        Row { cells: vec![BLANK; cols], used: 0, tainted: false }
+    }
+
+    fn clear(&mut self) {
+        self.cells[..self.used].fill(BLANK);
+        self.used = 0;
+        self.tainted = false;
+    }
+}
+
 pub struct Screen {
     rows: usize,
     cols: usize,
@@ -205,6 +220,8 @@ pub struct Screen {
     wrap_pending: bool,
     pen: Pen,
     pen_id: u32,
+    /// The pen in use before this one.
+    pen_before: u32,
     pens: Vec<Pen>,
     pen_ids: HashMap<Pen, u32>,
     app_link: bool,
@@ -248,7 +265,7 @@ impl Screen {
     pub fn new(rows: usize, cols: usize) -> Screen {
         let rows = rows.max(1);
         let cols = cols.max(1);
-        let grid = vec![Row { cells: vec![BLANK; cols], tainted: false }; rows];
+        let grid = vec![Row::blank(cols); rows];
         let unknown = Saved { row: 0, col: 0, pen: Pen::default(), anchored: false };
         Screen {
             rows,
@@ -260,6 +277,7 @@ impl Screen {
             wrap_pending: false,
             pen: Pen::default(),
             pen_id: 0,
+            pen_before: 0,
             pens: vec![Pen::default()],
             pen_ids: HashMap::from([(Pen::default(), 0)]),
             app_link: false,
@@ -312,7 +330,7 @@ impl Screen {
     pub fn resize(&mut self, rows: usize, cols: usize) {
         let rows = rows.max(1);
         let cols = cols.max(1);
-        let grid = vec![Row { cells: vec![BLANK; cols], tainted: false }; rows];
+        let grid = vec![Row::blank(cols); rows];
         self.grids = [grid.clone(), grid];
         self.rows = rows;
         self.cols = cols;
@@ -361,9 +379,16 @@ impl Screen {
 
     /// Characters were pushed to the right on `row`: did any end up past the watched edge?
     fn note_spill(&mut self, row: usize) {
-        if self.edge < self.cols && self.line(row).cells[self.edge..].iter().any(|cell| *cell != BLANK) {
+        let line = self.line(row);
+        if self.edge < line.used && line.cells[self.edge..line.used].iter().any(|cell| *cell != BLANK) {
             self.spilled = Some(row);
         }
+    }
+
+    /// Whether a character is simply written where the cursor is and moves it on: text
+    /// wraps at the right edge, and nothing is pushed aside to make room.
+    pub fn writes_plainly(&self) -> bool {
+        self.autowrap && !self.insert
     }
 
     pub fn on_alternate_screen(&self) -> bool {
@@ -429,8 +454,7 @@ impl Screen {
         }
         for grid in &mut self.grids {
             for row in grid.iter_mut() {
-                row.cells.fill(BLANK);
-                row.tainted = false;
+                row.clear();
             }
         }
     }
@@ -497,9 +521,15 @@ impl Screen {
                                 i = end;
                                 continue;
                             }
-                            0xc2..=0xdf => self.start_utf8(b, 2),
-                            0xe0..=0xef => self.start_utf8(b, 3),
-                            0xf0..=0xf4 => self.start_utf8(b, 4),
+                            0xc2..=0xf4 => match leading_char(&bytes[i..]) {
+                                // All of it is here, as it nearly always is.
+                                Some((c, len)) => {
+                                    self.print(c);
+                                    i += len;
+                                    continue;
+                                }
+                                None => self.start_utf8(b, 2 + (b >= 0xe0) as usize + (b >= 0xf0) as usize),
+                            },
                             _ => self.print('\u{fffd}'),
                         }
                     }
@@ -676,7 +706,9 @@ impl Screen {
         if !self.blind {
             let cell = Cell { ch: c, width: width as u8, pen: self.pen_id, link: if self.app_link { APP_LINK } else { 0 } };
             let insert = self.insert;
-            let cells = &mut self.line_mut(row).cells;
+            let line = self.line_mut(row);
+            line.used = (if insert { line.used + width } else { line.used }).max(col + width).min(cols);
+            let cells = &mut line.cells;
             if insert {
                 for _ in 0..width {
                     cells.insert(col, BLANK);
@@ -728,7 +760,9 @@ impl Screen {
             let count = run.len().min(self.cols - col);
             if !self.blind {
                 let (pen, link) = (self.pen_id, if self.app_link { APP_LINK } else { 0 });
-                let cells = &mut self.line_mut(row).cells;
+                let line = self.line_mut(row);
+                line.used = line.used.max(col + count);
+                let cells = &mut line.cells;
                 for (cell, &b) in cells[col..col + count].iter_mut().zip(run) {
                     *cell = Cell { ch: b as char, width: 1, pen, link };
                 }
@@ -755,14 +789,18 @@ impl Screen {
         }
         let cols = self.cols;
         let line = self.line_mut(row);
-        let to = to.min(cols);
+        if from == 0 && to >= cols {
+            line.tainted = false;
+        }
+        // What lies beyond `used` is blank already.
+        let to = to.min(line.used);
         if from >= to {
             return;
         }
         line.cells[from..to].fill(BLANK);
         repair_around(&mut line.cells, from, to);
-        if from == 0 && to == cols {
-            line.tainted = false;
+        if to == line.used {
+            line.used = from;
         }
     }
 
@@ -775,8 +813,7 @@ impl Screen {
         region.rotate_left(count);
         let len = region.len();
         for row in &mut region[len - count..] {
-            row.cells.fill(BLANK);
-            row.tainted = false;
+            row.clear();
         }
     }
 
@@ -788,8 +825,7 @@ impl Screen {
         let region = &mut self.grids[self.alt as usize][top..=bottom];
         region.rotate_right(count);
         for row in &mut region[..count] {
-            row.cells.fill(BLANK);
-            row.tainted = false;
+            row.clear();
         }
     }
 
@@ -916,8 +952,13 @@ impl Screen {
         if self.blind {
             return;
         }
-        // A program uses a handful of pens over and over: looking through the latest
-        // ones is quicker than hashing.
+        // A program uses a handful of pens over and over, most often going back to the
+        // one before: looking at that, then through the latest ones, is quicker than hashing.
+        let before = std::mem::replace(&mut self.pen_before, self.pen_id);
+        if self.pens[before as usize] == pen {
+            self.pen_id = before;
+            return;
+        }
         let recent = self.pens.len().saturating_sub(8);
         if let Some(found) = self.pens[recent..].iter().position(|known| *known == pen) {
             self.pen_id = (recent + found) as u32;
@@ -1077,7 +1118,9 @@ impl Screen {
             }
             (0, 0, b'@') => {
                 let count = arg(0, 1).min(cols - col);
-                let cells = &mut self.line_mut(row).cells;
+                let line = self.line_mut(row);
+                line.used = (line.used + count).min(cols);
+                let cells = &mut line.cells;
                 for _ in 0..count {
                     cells.insert(col, BLANK);
                 }
@@ -1281,6 +1324,24 @@ impl Screen {
             self.lose_track();
         }
     }
+}
+
+/// The multi-byte character `bytes` starts with and its length, if all of it is there
+/// and well formed.
+pub fn leading_char(bytes: &[u8]) -> Option<(char, usize)> {
+    let first = *bytes.first()?;
+    let more = |at: usize| bytes.get(at).filter(|b| (0x80..0xc0).contains(*b)).map(|b| (b & 0x3f) as u32);
+    let (code, len) = match first {
+        0xc2..=0xdf => ((first as u32 & 0x1f) << 6 | more(1)?, 2),
+        0xe0..=0xef => ((first as u32 & 0x0f) << 12 | more(1)? << 6 | more(2)?, 3),
+        0xf0..=0xf4 => ((first as u32 & 0x07) << 18 | more(1)? << 12 | more(2)? << 6 | more(3)?, 4),
+        _ => return None,
+    };
+    // Not a longer spelling of a character that has a shorter one.
+    if code < [0x80, 0x800, 0x10000][len - 2] {
+        return None;
+    }
+    Some((char::from_u32(code)?, len))
 }
 
 fn mouse_bit(mode: u16) -> Option<u8> {

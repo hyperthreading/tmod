@@ -23,8 +23,7 @@
 //!   that wide would have dropped: they are erased as soon as the model shows them there;
 //! * rectangular area operations, which name columns without moving the cursor.
 
-use crate::screen::Screen;
-use std::io::Write;
+use crate::screen::{leading_char, Screen};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthChar;
 
@@ -62,13 +61,66 @@ fn whole_piece(bytes: &[u8]) -> usize {
     }
 }
 
-/// Move the terminal's cursor to a column (0-based) of its row.
+/// The parameters and final byte of the `CSI` sequence `bytes` starts with, if it is all
+/// there and has nothing but parameters in it.
+fn plain_sequence(bytes: &[u8]) -> Option<(&[u8], u8)> {
+    let rest = bytes.strip_prefix(b"\x1b[")?;
+    let len = rest.iter().position(|b| !(0x30..=0x3f).contains(b)).unwrap_or(rest.len());
+    match rest.get(len) {
+        Some(&last @ 0x40..=0x7e) => Some((&rest[..len], last)),
+        _ => None,
+    }
+}
+
+/// The length of the `OSC` string `bytes` starts with, if it is all there and ends the
+/// usual way; otherwise 0.
+fn whole_string(bytes: &[u8]) -> usize {
+    let Some(end) = bytes.iter().skip(2).position(|b| matches!(b, 0x07 | 0x18 | 0x1a | 0x1b)) else { return 0 };
+    match bytes[end + 2..] {
+        [0x07, ..] => end + 3,
+        [0x1b, b'\\', ..] => end + 4,
+        _ => 0,
+    }
+}
+
+/// Whether these are the parameters of a private mode that can be set or reset without
+/// the cursor going anywhere and without text being written any differently afterwards.
+fn keeps_the_cursor(params: &[u8]) -> bool {
+    let Some(mode) = params.strip_prefix(b"?") else { return false };
+    // Not origin mode, autowrap, 132 columns, margins, or the alternate screen and the
+    // cursor saved with it.
+    !mode.is_empty()
+        && mode.len() <= 4
+        && mode.iter().all(u8::is_ascii_digit)
+        && !matches!(mode, b"3" | b"6" | b"7" | b"47" | b"69" | b"1047" | b"1048" | b"1049")
+}
+
+/// By hand, because one is written for every line and every cursor address.
+fn push_number(mut n: usize, into: &mut Vec<u8>) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    into.extend_from_slice(&digits[at..]);
+}
+
+/// `CSI n G`, which moves the cursor to a column (0-based here) of its row.
+fn push_column_address(col: usize, into: &mut Vec<u8>) {
+    into.extend_from_slice(b"\x1b[");
+    push_number(col + 1, into);
+    into.push(b'G');
+}
+
 fn send_column(col: usize, outer: &mut Screen, out: &mut Vec<u8>) {
-    let mut buf = [0u8; 32];
-    let mut rest = &mut buf[..];
-    let _ = write!(rest, "\x1b[{}G", col + 1);
-    let used = 32 - rest.len();
-    send(&buf[..used], outer, out);
+    let start = out.len();
+    push_column_address(col, out);
+    outer.feed(&out[start..]);
 }
 
 /// Append to the terminal's stream, keeping the model of the terminal up to date.
@@ -156,13 +208,13 @@ impl Center {
     pub fn feed(&mut self, bytes: &[u8], outer: &mut Screen, out: &mut Vec<u8>) {
         let mut at = 0;
         while at < bytes.len() {
-            // Most of what a program writes is text that stays on its row, and such a
-            // stretch comes out the same sent whole as sent a character at a time.
+            // Most of what a program writes is text, colors and line ends, and where those
+            // leave the two cursors can be told without asking: such a stretch comes out
+            // the same sent whole as sent a piece at a time.
             if !self.moved && self.inner.at_rest() && self.in_step(outer) {
-                let run = self.plain_run(&bytes[at..]);
-                if run > 0 {
-                    self.pass_text(&bytes[at..at + run], outer, out);
-                    at += run;
+                let len = self.stretch(&bytes[at..], outer, out);
+                if len > 0 {
+                    at += len;
                     continue;
                 }
             }
@@ -201,58 +253,122 @@ impl Center {
         self.left == 0 || outer.column() == self.left + self.inner.column()
     }
 
-    /// How many of the leading bytes are whole characters that fit on the cursor's row
-    /// without reaching past the program's right edge. Anything that needs a closer look
-    /// (a control, a character of uncertain width, one cut off by the end of `bytes`)
-    /// ends the run.
-    fn plain_run(&self, bytes: &[u8]) -> usize {
-        // With no margin nothing is rewritten, and where the text wraps is `inner`'s business.
-        let mut room = if self.left == 0 { usize::MAX } else { self.width.saturating_sub(self.inner.column()) };
-        let mut at = 0;
-        while at < bytes.len() && room > 0 {
-            let first = bytes[at];
-            if (0x20..=0x7e).contains(&first) {
-                at += 1;
-                room -= 1;
-                continue;
-            }
-            let len = match first {
-                0xc2..=0xdf => 2,
-                0xe0..=0xef => 3,
-                0xf0..=0xf4 => 4,
-                _ => break,
-            };
-            let Some(c) = bytes.get(at..at + len).and_then(|b| std::str::from_utf8(b).ok()).and_then(|s| s.chars().next())
-            else {
-                break;
-            };
-            match c.width() {
-                Some(width @ 1..=2) if width <= room => {
+    /// Send on as much of the start of `bytes` as needs no looking at: characters that fit
+    /// on the cursor's row without reaching the program's right edge and, while the
+    /// program's terminal is in its ordinary modes, the commonest controls, whose effect
+    /// on the two cursors is known beforehand (colors, line ends, cursor addresses, which
+    /// are moved over here, and a few that leave the column alone). Returns how many
+    /// bytes that was. Anything else ends the stretch: other controls, a character of
+    /// uncertain width, one cut off by the end of `bytes`.
+    fn stretch(&mut self, bytes: &[u8], outer: &mut Screen, out: &mut Vec<u8>) -> usize {
+        let centered = self.left > 0;
+        // With no margin nothing is rewritten, and everything is `inner`'s business.
+        let ordinary = !centered || self.inner.writes_plainly();
+        let mut room = if centered { self.width.saturating_sub(self.inner.column()) } else { usize::MAX };
+        // Whether erasing would leave the default background behind: known at the start,
+        // and after that only as far as the colors chosen on the way are simple to follow.
+        let mut plain_ground = !self.inner.erases_in_color();
+        let start = out.len();
+        let (mut at, mut copied) = (0, 0);
+        while at < bytes.len() {
+            match bytes[at] {
+                0x20..=0x7e if room > 0 => {
+                    at += 1;
+                    room -= 1;
+                }
+                b'\r' if ordinary => {
+                    at += 1;
+                    if centered {
+                        // The start of the row is the margin's width further in.
+                        out.extend_from_slice(&bytes[copied..at]);
+                        push_column_address(self.left, out);
+                        copied = at;
+                        room = self.width;
+                    }
+                }
+                // Not from the last column with a wrap pending, which a line feed calls off.
+                b'\n' if ordinary && room > 0 => at += 1,
+                // A title, a hyperlink, the clipboard: nothing the cursor moves for.
+                0x1b if ordinary && bytes.get(at + 1) == Some(&b']') => match whole_string(&bytes[at..]) {
+                    0 => break,
+                    len => at += len,
+                },
+                0x1b if ordinary => {
+                    let Some((params, last)) = plain_sequence(&bytes[at..]) else { break };
+                    let len = params.len() + 3;
+                    let digits = |allowed: &[u8]| params.iter().all(|b| b.is_ascii_digit() || allowed.contains(b));
+                    match last {
+                        b'm' if digits(b";:") => {
+                            if matches!(params, b"" | b"0") {
+                                plain_ground = true;
+                            } else if params.contains(&b'4') || params.windows(2).any(|pair| pair == b"10") {
+                                // It may have set a background (40-49, 100-107).
+                                plain_ground = false;
+                            }
+                        }
+                        // In a color it has to be kept out of the margins, which takes a look.
+                        b'K' if digits(b"") && plain_ground => {}
+                        // Forward, short of the last column, where the two terminals differ.
+                        b'C' if digits(b"") && room > self.column_named(params, false) => {
+                            room -= self.column_named(params, false);
+                        }
+                        // Up, down, and erasing in the display: the column stays. Up and down
+                        // call off a pending wrap, like a line feed.
+                        b'A' | b'B' if digits(b"") && room > 0 => {}
+                        b'J' if digits(b"") => {}
+                        b'h' | b'l' if keeps_the_cursor(params) => {}
+                        b'H' | b'f' | b'G' | b'`' if digits(b";") => {
+                            if centered {
+                                let named = if matches!(last, b'G' | b'`') { 0 } else { 1 };
+                                let mut fields = params.split(|b| *b == b';');
+                                let column = self.column_named(fields.nth(named).unwrap_or(b""), false);
+                                out.extend_from_slice(&bytes[copied..at]);
+                                copied = at;
+                                if !self.rewrite(&bytes[at..at + len], out) {
+                                    break;
+                                }
+                                copied = at + len;
+                                room = self.width + 1 - column;
+                            }
+                        }
+                        _ => break,
+                    }
                     at += len;
-                    room -= width;
+                }
+                0xc2..=0xf4 => {
+                    let Some((c, len)) = leading_char(&bytes[at..]) else { break };
+                    match c.width() {
+                        Some(width @ 1..=2) if width <= room => {
+                            at += len;
+                            room -= width;
+                        }
+                        _ => break,
+                    }
                 }
                 _ => break,
             }
         }
-        at
-    }
-
-    /// Send on text found by `plain_run`.
-    fn pass_text(&mut self, run: &[u8], outer: &mut Screen, out: &mut Vec<u8>) {
-        self.inner.feed(run);
-        if self.left == 0 {
+        if at == 0 {
+            return 0;
+        }
+        out.extend_from_slice(&bytes[copied..at]);
+        self.inner.feed(&bytes[..at]);
+        debug_assert!(!centered || !ordinary || self.inner.column() + room == self.width, "lost count of the column");
+        if !centered {
             // A wrap seen here must not be acted on once there is a margin.
             self.inner.take_autowrapped();
             outer.watch_past(usize::MAX);
-            send(run, outer, out);
-            return;
+            outer.feed(&out[start..]);
+            return at;
         }
         outer.watch_past(self.left + self.width);
-        send(run, outer, out);
+        outer.feed(&out[start..]);
+        // Neither should find anything to do after an ordinary stretch.
         if let Some(row) = outer.take_spill() {
             self.wipe_margin(row, outer, out);
         }
         self.pin(outer, out);
+        at
     }
 
     /// Send on one complete character or control sequence, which `inner` has already read.
@@ -271,10 +387,13 @@ impl Center {
         }
         outer.watch_past(self.left + self.width);
         match piece[0] {
-            0x1b => match self.rewrite(piece) {
-                Some(moved) => send(&moved, outer, out),
-                None => send(piece, outer, out),
-            },
+            0x1b => {
+                let start = out.len();
+                match self.rewrite(piece, out) {
+                    true => outer.feed(&out[start..]),
+                    false => send(piece, outer, out),
+                }
+            }
             0x00..=0x1f | 0x7f => send(piece, outer, out),
             _ => {
                 if wrapped {
@@ -321,15 +440,34 @@ impl Center {
         }
     }
 
-    /// The same control sequence with its columns moved `left` over, for those that name columns.
-    fn rewrite(&self, piece: &[u8]) -> Option<Vec<u8>> {
-        let body = piece.strip_prefix(b"\x1b[")?;
-        let (&last, rest) = body.split_last()?;
+    /// The column of the program's screen (1-based) that a parameter names.
+    fn column_named(&self, field: &[u8], right_edge: bool) -> usize {
+        // However big the number, it is the last column: what the model of the program's
+        // screen makes of it too, and the two have to agree.
+        let number = field.iter().fold(0usize, |n, &b| n.saturating_mul(10).saturating_add((b - b'0') as usize));
+        match number {
+            0 if right_edge => self.width,
+            0 => 1,
+            n => n.min(self.width),
+        }
+    }
+
+    /// Write the same control sequence with its columns moved `left` over, for those that
+    /// name columns. False, with nothing written, for any other.
+    fn rewrite(&self, piece: &[u8], into: &mut Vec<u8>) -> bool {
+        let Some(body) = piece.strip_prefix(b"\x1b[") else { return false };
+        let Some((&last, rest)) = body.split_last() else { return false };
         let split = rest.iter().position(|b| !(b.is_ascii_digit() || *b == b';')).unwrap_or(rest.len());
         let (params, inter) = rest.split_at(split);
 
         if inter.is_empty() && last == b'K' && self.inner.erases_in_color() {
-            return self.erase_in_line(params);
+            return match self.erase_in_line(params) {
+                Some(erase) => {
+                    into.extend_from_slice(&erase);
+                    true
+                }
+                None => false,
+            };
         }
 
         // Which parameters are columns (true: one that defaults to the right edge), and
@@ -341,29 +479,28 @@ impl Center {
             (b"$", b'z' | b'{') => (&[(1, false), (3, true)], 4),
             (b"$", b'r' | b't') => (&[(1, false), (3, true)], usize::MAX),
             (b"$", b'v') => (&[(1, false), (3, true), (6, false)], 8),
-            _ => return None,
+            _ => return false,
         };
-        let mut fields: Vec<String> =
-            std::str::from_utf8(params).ok()?.split(';').map(str::to_string).collect();
-        if fields.len() > most {
-            return None;
+        let given = params.split(|b| *b == b';').count();
+        if given > most {
+            return false;
         }
-        for &(index, right_edge) in columns {
-            if fields.len() <= index {
-                fields.resize(index + 1, String::new());
+        let count = columns.iter().map(|&(index, _)| index + 1).fold(given, usize::max);
+        let mut fields = params.split(|b| *b == b';');
+        into.extend_from_slice(b"\x1b[");
+        for index in 0..count {
+            if index > 0 {
+                into.push(b';');
             }
-            let column = match fields[index].parse::<usize>() {
-                Ok(n) if n > 0 => n.min(self.width),
-                _ if right_edge => self.width,
-                _ => 1,
-            };
-            fields[index] = (self.left + column).to_string();
+            let field = fields.next().unwrap_or(b"");
+            match columns.iter().find(|&&(column, _)| column == index) {
+                Some(&(_, right_edge)) => push_number(self.left + self.column_named(field, right_edge), into),
+                None => into.extend_from_slice(field),
+            }
         }
-        let mut moved = b"\x1b[".to_vec();
-        moved.extend_from_slice(fields.join(";").as_bytes());
-        moved.extend_from_slice(inter);
-        moved.push(last);
-        Some(moved)
+        into.extend_from_slice(inter);
+        into.push(last);
+        true
     }
 
     /// Erase part of the row without touching the margins. `pin` puts the cursor back after.
@@ -458,6 +595,48 @@ mod tests {
         let mut out = Vec::new();
         center.feed(b"abc", &mut outer, &mut out);
         assert_eq!(String::from_utf8_lossy(&out), format!("a\x1b[{}Gbc", LEFT + 2));
+    }
+
+    /// A long jumble of text and controls, the same for the same seed.
+    fn jumble(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed;
+        let mut next = move |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let pieces: &[&str] = &[
+            "\r", "\n", "\r\n", "\x08", "\t", " ", "hello", "The quick brown fox jumps over the lazy dog", "\u{d55c}\u{ae00}",
+            "a\u{0301}", "\u{1f600}", "\x1b[K", "\x1b[1K", "\x1b[2K", "\x1b[J", "\x1b[2J", "\x1b[m", "\x1b[1;31;44m", "\x1b[38;5;196m",
+            "\x1b[48;2;1;2;3m", "\x1b[32m", "\x1b[104m", "\x1b[@", "\x1b[2P", "\x1b[5X", "\x1b[L", "\x1b[M", "\x1b7", "\x1b8", "\x1bM",
+            "\x1b[?7l", "\x1b[?7h", "\x1b[?1049h", "\x1b[?1049l", "\x1b[3;8r", "\x1b[r", "\x1b[3b", "\x1b]0;title\x07",
+            "\x1b]8;;http://x.example/\x1b\\link\x1b]8;;\x1b\\", "\x1b[?25l", "\x1b[?25h", "\x1b[?2026h", "\x1b[6n", "\x1b[A", "\x1b[3B",
+            "\x1b[10C", "\x1b[C", "\x1b[4D", "\x1b[G", "\x1b[H", "\x1b[;5H", "\x1b[1;2;3H", "\x1b[99999999999999999999G", "\x1b[?6h",
+            "\x1b[?6l", "\x1b]2;cut\x18", "\x1b[>4;2m", "\x1b[2;3;4;9$z", "\x1b[1;40H", "\x1b[1;41H",
+        ];
+        let mut out = Vec::new();
+        while out.len() < len {
+            match next(8) {
+                0 => out.extend(format!("\x1b[{};{}H", next(14), next(45)).bytes()),
+                1 => out.extend(format!("\x1b[{}G", next(45)).bytes()),
+                2 => out.extend((0..1 + next(60)).map(|_| b'a' + next(26) as u8)),
+                3 => out.extend("\u{ac00}".repeat(1 + next(30) as usize).bytes()),
+                _ => out.extend(pieces[next(pieces.len() as u64) as usize].bytes()),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn anything_comes_out_the_same_however_it_is_split() {
+        // Whole stretches are sent on at once when they arrive whole, and piece by piece
+        // when they do not: the terminal must be sent the same either way.
+        for seed in 1..=24 {
+            let stream = jumble(seed, 6000);
+            let whole = centered(&[&stream], usize::MAX).concat();
+            for chunk in [1, 2, 5, 64, 1000] {
+                assert!(centered(&[&stream], chunk).concat() == whole, "seed {seed}, in pieces of {chunk}");
+            }
+        }
     }
 
     #[test]
@@ -671,25 +850,31 @@ mod tests {
         }
         println!("{:18} {:>12} {:>12} {:>12}", "MB/s", "model only", "centered", "no margin");
         for (name, bytes) in &loads {
-            let rate = |elapsed: std::time::Duration| bytes.len() as f64 / 1e6 / elapsed.as_secs_f64();
-            let start = Instant::now();
-            let mut outer = Screen::new(rows, real);
-            for piece in bytes.chunks(16 * 1024) {
-                outer.feed(piece);
-            }
-            let model = rate(start.elapsed());
-            let mut rates = Vec::new();
-            for left in [left, 0] {
-                let start = Instant::now();
-                let mut center = Center::new(rows, width, left);
-                let mut outer = Screen::new(rows, if left == 0 { width } else { real });
-                let mut out = Vec::new();
+            // The best of a few runs: the machine has other things to do.
+            let best = |run: &dyn Fn()| {
+                let fastest = (0..5).map(|_| (Instant::now(), run()).0.elapsed()).min().unwrap();
+                bytes.len() as f64 / 1e6 / fastest.as_secs_f64()
+            };
+            let model = best(&|| {
+                let mut outer = Screen::new(rows, real);
                 for piece in bytes.chunks(16 * 1024) {
-                    out.clear();
-                    center.feed(piece, &mut outer, &mut out);
+                    outer.feed(piece);
                 }
-                rates.push(rate(start.elapsed()));
-            }
+            });
+            let rates: Vec<f64> = [left, 0]
+                .iter()
+                .map(|&left| {
+                    best(&|| {
+                        let mut center = Center::new(rows, width, left);
+                        let mut outer = Screen::new(rows, if left == 0 { width } else { real });
+                        let mut out = Vec::new();
+                        for piece in bytes.chunks(16 * 1024) {
+                            out.clear();
+                            center.feed(piece, &mut outer, &mut out);
+                        }
+                    })
+                })
+                .collect();
             println!("{name:18} {model:12.1} {:12.1} {:12.1}", rates[0], rates[1]);
         }
     }

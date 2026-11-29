@@ -34,6 +34,11 @@ const CURSOR_REPLY_WAIT: Duration = Duration::from_millis(200);
 /// How long the program is told a slightly different size, to make it redraw
 /// after its screen has moved but not changed size.
 const REDRAW_NUDGE: Duration = Duration::from_millis(60);
+/// A pty hands its reader no more than this at a time (on macOS; elsewhere it is
+/// some multiple of it), and wakes the reader for each piece.
+const PTY_BLOCK: usize = 1024;
+/// How long the end of a burst of output may wait for the rest of the burst.
+const OUTPUT_HOLD: Duration = Duration::from_millis(1);
 
 const USAGE: &str = "\
 Usage: ptyopt [-c COLS] [--center] [--] COMMAND [ARGS...]
@@ -491,17 +496,30 @@ struct View {
     dirty: bool,
     /// The terminal has not answered our cursor request yet; the answer must not reach the child.
     reply_due: Option<Instant>,
+    /// Output on its way to the terminal that is waiting for more to go with it (see `show`).
+    held: Vec<u8>,
 }
 
 impl View {
-    /// Send the program's output to the terminal.
-    fn show(&mut self, data: &[u8], scratch: &mut Vec<u8>) -> bool {
+    /// Send the program's output to the terminal. `more_coming`: the program is in the
+    /// middle of a burst, so the end of this piece can go out with the next.
+    fn show(&mut self, data: &[u8], more_coming: bool) -> bool {
         self.dirty = self.linker.is_some();
         match &mut self.center {
             Some(center) => {
-                scratch.clear();
-                center.feed(data, &mut self.screen, scratch);
-                write_all(1, scratch)
+                center.feed(data, &mut self.screen, &mut self.held);
+                // Centering makes the output a little longer than what was read: a full
+                // read no longer fits in one piece of the terminal's pty, and its last few
+                // bytes would cost the terminal a second read, and a second wait, every
+                // time. Writing whole pieces and keeping the rest for the next one halves
+                // the traffic while output is pouring out.
+                let ready = match more_coming {
+                    true => self.held.len() / PTY_BLOCK * PTY_BLOCK,
+                    false => self.held.len(),
+                };
+                let sent = write_all(1, &self.held[..ready]);
+                self.held.drain(..ready);
+                sent
             }
             None => {
                 let sent = write_all(1, data);
@@ -511,9 +529,19 @@ impl View {
         }
     }
 
+    /// Send what `show` kept back.
+    fn flush(&mut self) -> bool {
+        let sent = self.held.is_empty() || write_all(1, &self.held);
+        self.held.clear();
+        sent
+    }
+
     /// Re-link wrapped URLs. `width` is how wide the program believes the terminal is.
     fn patch(&mut self, width: u16) -> bool {
         self.dirty = false;
+        if !self.flush() {
+            return false;
+        }
         let Some(linker) = &mut self.linker else { return true };
         let left = self.center.as_ref().map_or(0, |c| c.left());
         let patch = linker.patch(&mut self.screen, left + width as usize);
@@ -523,6 +551,7 @@ impl View {
     /// The terminal changed size, or something else drew on it behind our back.
     /// Returns whether the program's screen is now drawn somewhere else.
     fn resize(&mut self, real: libc::winsize, child: libc::winsize) -> bool {
+        self.flush();
         self.screen.resize(real.ws_row as usize, real.ws_col as usize);
         let Some(center) = &mut self.center else { return false };
         let left = margin(real.ws_col, child.ws_col) as usize;
@@ -583,6 +612,7 @@ fn run(max_cols: u16, want_links: bool, want_center: bool, argv: &[CString]) -> 
         }),
         dirty: false,
         reply_due: None,
+        held: Vec::new(),
     });
     if let Some(v) = &mut view {
         let mut typed = Vec::new();
@@ -631,7 +661,6 @@ fn run(max_cols: u16, want_links: bool, want_center: bool, argv: &[CString]) -> 
     }
 
     let mut buf = vec![0u8; 64 * 1024];
-    let mut scratch: Vec<u8> = Vec::new();
     // The start of a mouse report whose end has not been read yet.
     let mut cut_off: Vec<u8> = Vec::new();
     // Until when the program is told a size one row short, so that it redraws.
@@ -668,6 +697,10 @@ fn run(max_cols: u16, want_links: bool, want_center: bool, argv: &[CString]) -> 
         }
         if let Some(until) = nudge_until {
             let left = until.saturating_duration_since(Instant::now());
+            wait = Some(wait.map_or(left, |w| w.min(left)));
+        }
+        if view.as_ref().is_some_and(|v| !v.held.is_empty()) {
+            let left = OUTPUT_HOLD.saturating_sub(last_output.elapsed());
             wait = Some(wait.map_or(left, |w| w.min(left)));
         }
         let mut tv = wait.map(|w| libc::timeval { tv_sec: 0, tv_usec: w.as_micros() as libc::suseconds_t });
@@ -709,6 +742,9 @@ fn run(max_cols: u16, want_links: bool, want_center: bool, argv: &[CString]) -> 
                         if libc::WIFSTOPPED(status) {
                             // The child suspended itself (Ctrl-Z): give the terminal
                             // back and stop too, so the shell's job control sees it.
+                            if let Some(v) = &mut view {
+                                v.flush();
+                            }
                             set_termios(&saved_termios);
                             unsafe { libc::kill(libc::getpid(), libc::SIGSTOP) };
                             set_termios(&raw);
@@ -740,7 +776,8 @@ fn run(max_cols: u16, want_links: bool, want_center: bool, argv: &[CString]) -> 
             if n > 0 {
                 let data = &buf[..n as usize];
                 let sent = match &mut view {
-                    Some(v) => v.show(data, &mut scratch),
+                    // A read this full means the program had more to say than fitted.
+                    Some(v) => v.show(data, data.len() >= PTY_BLOCK),
                     None => write_all(1, data),
                 };
                 if !sent {
@@ -791,6 +828,9 @@ fn run(max_cols: u16, want_links: bool, want_center: bool, argv: &[CString]) -> 
         }
 
         if let Some(v) = &mut view {
+            if !v.held.is_empty() && last_output.elapsed() >= OUTPUT_HOLD && !v.flush() {
+                break;
+            }
             if v.dirty && last_output.elapsed() >= PATCH_IDLE && !v.patch(child_size.ws_col) {
                 break;
             }
@@ -805,6 +845,7 @@ fn run(max_cols: u16, want_links: bool, want_center: bool, argv: &[CString]) -> 
     }
 
     if let Some(v) = &mut view {
+        v.flush();
         if v.dirty {
             v.patch(child_size.ws_col);
         }
