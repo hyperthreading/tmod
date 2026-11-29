@@ -1,0 +1,1326 @@
+//! A model of what the outer terminal is showing, built by reading the same
+//! bytes it receives. It exists so wrapped URLs can be found and re-linked;
+//! it never changes the stream itself.
+//!
+//! The model must never claim more than it knows, because a patch written to
+//! the wrong place corrupts the display. Two rules keep it honest:
+//!
+//! * `anchored` says whether the model's row numbers are the terminal's real
+//!   row numbers. Until an absolute position is seen, the model only tracks
+//!   rows relative to the cursor, keeps its cursor at or above the real one,
+//!   and forgets all content ("fog") whenever an operation could behave
+//!   differently depending on where the cursor really is.
+//! * Anything it does not understand makes it lose track entirely.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthChar;
+
+/// `Cell::link` value for a hyperlink the program set itself. Larger values are ours.
+pub const APP_LINK: u32 = 1;
+
+/// A program that enables synchronized output and never disables it is ignored after this.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
+pub enum Color {
+    #[default]
+    Default,
+    /// The 16 named colors, kept apart from `Indexed` because bold may brighten them.
+    Basic(u8),
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
+
+const BOLD: u8 = 1;
+const DIM: u8 = 2;
+const ITALIC: u8 = 4;
+const BLINK: u8 = 8;
+const INVERSE: u8 = 16;
+const HIDDEN: u8 = 32;
+const STRIKE: u8 = 64;
+const OVERLINE: u8 = 128;
+
+/// The graphic rendition text is drawn with.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
+pub struct Pen {
+    flags: u8,
+    /// 0 none, 1 single, 2 double, 3 curly, 4 dotted, 5 dashed.
+    underline: u8,
+    fg: Color,
+    bg: Color,
+    ul: Color,
+}
+
+impl Pen {
+    /// Append the SGR sequence that selects exactly this pen.
+    pub fn write_sgr(&self, out: &mut Vec<u8>) {
+        let mut s = String::from("\x1b[0");
+        for (bit, code) in [
+            (BOLD, 1),
+            (DIM, 2),
+            (ITALIC, 3),
+            (BLINK, 5),
+            (INVERSE, 7),
+            (HIDDEN, 8),
+            (STRIKE, 9),
+            (OVERLINE, 53),
+        ] {
+            if self.flags & bit != 0 {
+                s += &format!(";{code}");
+            }
+        }
+        match self.underline {
+            0 => {}
+            1 => s += ";4",
+            n => s += &format!(";4:{n}"),
+        }
+        for (color, normal, bright, extended) in [(self.fg, 30, 90, 38), (self.bg, 40, 100, 48)] {
+            match color {
+                Color::Default => {}
+                Color::Basic(n) if n < 8 => s += &format!(";{}", normal + n),
+                Color::Basic(n) => s += &format!(";{}", bright + n - 8),
+                Color::Indexed(n) => s += &format!(";{extended};5;{n}"),
+                Color::Rgb(r, g, b) => s += &format!(";{extended};2;{r};{g};{b}"),
+            }
+        }
+        match self.ul {
+            Color::Default => {}
+            Color::Basic(n) | Color::Indexed(n) => s += &format!(";58:5:{n}"),
+            Color::Rgb(r, g, b) => s += &format!(";58:2::{r}:{g}:{b}"),
+        }
+        s.push('m');
+        out.extend_from_slice(s.as_bytes());
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Cell {
+    pub ch: char,
+    /// 1 or 2; 0 marks the second half of a wide character.
+    pub width: u8,
+    pub pen: u32,
+    /// 0 for none, `APP_LINK`, or a link id of ours.
+    pub link: u32,
+}
+
+const BLANK: Cell = Cell { ch: ' ', width: 1, pen: 0, link: 0 };
+
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub cells: Vec<Cell>,
+    /// A character whose width terminals disagree on was drawn here, so the
+    /// columns of everything on the row are uncertain.
+    pub tainted: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Saved {
+    row: usize,
+    col: usize,
+    pen: Pen,
+    anchored: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum State {
+    Ground,
+    Esc,
+    EscInter,
+    Csi,
+    Osc,
+    OscEsc,
+    Str,
+    StrEsc,
+}
+
+pub struct Screen {
+    rows: usize,
+    cols: usize,
+    grids: [Vec<Row>; 2],
+    alt: bool,
+    row: usize,
+    col: usize,
+    /// The cursor sits on the last column and the next character wraps first.
+    wrap_pending: bool,
+    pen: Pen,
+    pen_id: u32,
+    pens: Vec<Pen>,
+    pen_ids: HashMap<Pen, u32>,
+    app_link: bool,
+    top: usize,
+    bottom: usize,
+    anchored: bool,
+    origin: bool,
+    margins: bool,
+    autowrap: bool,
+    insert: bool,
+    graphics: [bool; 2],
+    shifted: bool,
+    custom_tabs: bool,
+    sync_since: Option<Instant>,
+    saved: [Saved; 2],
+    last_char: Option<char>,
+    /// How many cursor position requests the program has sent.
+    pub cpr_queries: u32,
+    /// A character went to the next row because the previous one filled the last column.
+    autowrapped: bool,
+    /// Mouse reporting modes the program has switched on, one bit each (see `mouse_bit`).
+    mouse: u8,
+
+    state: State,
+    utf8: [u8; 4],
+    utf8_len: usize,
+    utf8_need: usize,
+    params: Vec<u8>,
+    inter: Vec<u8>,
+    string: Vec<u8>,
+    string_kind: u8,
+}
+
+impl Screen {
+    pub fn new(rows: usize, cols: usize) -> Screen {
+        let rows = rows.max(1);
+        let cols = cols.max(1);
+        let grid = vec![Row { cells: vec![BLANK; cols], tainted: false }; rows];
+        let unknown = Saved { row: 0, col: 0, pen: Pen::default(), anchored: false };
+        Screen {
+            rows,
+            cols,
+            grids: [grid.clone(), grid],
+            alt: false,
+            row: 0,
+            col: 0,
+            wrap_pending: false,
+            pen: Pen::default(),
+            pen_id: 0,
+            pens: vec![Pen::default()],
+            pen_ids: HashMap::from([(Pen::default(), 0)]),
+            app_link: false,
+            top: 0,
+            bottom: rows - 1,
+            anchored: false,
+            origin: false,
+            margins: false,
+            autowrap: true,
+            insert: false,
+            graphics: [false; 2],
+            shifted: false,
+            custom_tabs: false,
+            sync_since: None,
+            saved: [unknown; 2],
+            last_char: None,
+            cpr_queries: 0,
+            autowrapped: false,
+            mouse: 0,
+            state: State::Ground,
+            utf8: [0; 4],
+            utf8_len: 0,
+            utf8_need: 0,
+            params: Vec::new(),
+            inter: Vec::new(),
+            string: Vec::new(),
+            string_kind: 0,
+        }
+    }
+
+    /// Tell the model where the terminal's cursor really is (0-based).
+    pub fn set_cursor(&mut self, row: usize, col: usize) {
+        self.fog();
+        self.row = row.min(self.rows - 1);
+        self.col = col.min(self.cols - 1);
+        self.wrap_pending = false;
+        self.anchored = true;
+    }
+
+    /// The terminal changed size, or something else drew on it behind our back.
+    pub fn resize(&mut self, rows: usize, cols: usize) {
+        let rows = rows.max(1);
+        let cols = cols.max(1);
+        let grid = vec![Row { cells: vec![BLANK; cols], tainted: false }; rows];
+        self.grids = [grid.clone(), grid];
+        self.rows = rows;
+        self.cols = cols;
+        self.top = 0;
+        self.bottom = rows - 1;
+        self.col = self.col.min(cols - 1);
+        self.wrap_pending = false;
+        self.lose_track();
+    }
+
+    /// Tell the model which column the cursor is in, when its row is not known.
+    pub fn set_column(&mut self, col: usize) {
+        self.col = col.min(self.cols - 1);
+        self.wrap_pending = false;
+    }
+
+    /// The cursor's column, counting a cursor that is waiting to wrap as one past the edge.
+    pub fn column(&self) -> usize {
+        self.col + self.wrap_pending as usize
+    }
+
+    /// Nothing is half read: the next byte starts a new character or sequence.
+    pub fn at_rest(&self) -> bool {
+        self.state == State::Ground && self.utf8_need == 0
+    }
+
+    /// Inside the payload of an OSC, DCS or similar string.
+    pub fn in_string(&self) -> bool {
+        matches!(self.state, State::Osc | State::Str)
+    }
+
+    /// Whether a character has wrapped to the next row since this was last asked.
+    pub fn take_autowrapped(&mut self) -> bool {
+        std::mem::take(&mut self.autowrapped)
+    }
+
+    pub fn on_alternate_screen(&self) -> bool {
+        self.alt
+    }
+
+    /// Whether the program has switched on the given mouse mode (9, 1000, 1002, 1003, 1005, 1006, 1015, 1016).
+    pub fn mouse_mode(&self, mode: u16) -> bool {
+        mouse_bit(mode).is_some_and(|bit| self.mouse & bit != 0)
+    }
+
+    /// Erasing fills with a color rather than the default background.
+    pub fn erases_in_color(&self) -> bool {
+        self.pen.bg != Color::Default
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.rows, self.cols)
+    }
+
+    pub fn cursor(&self) -> (usize, usize) {
+        (self.row, self.col)
+    }
+
+    pub fn line(&self, row: usize) -> &Row {
+        &self.grids[self.alt as usize][row]
+    }
+
+    pub fn line_mut(&mut self, row: usize) -> &mut Row {
+        &mut self.grids[self.alt as usize][row]
+    }
+
+    pub fn pen(&self) -> Pen {
+        self.pen
+    }
+
+    pub fn pen_at(&self, id: u32) -> Pen {
+        self.pens[id as usize]
+    }
+
+    /// Whether it is safe to move the cursor away, redraw some cells and come back.
+    pub fn can_patch(&self) -> bool {
+        self.state == State::Ground
+            && self.utf8_need == 0
+            && !self.origin
+            && !self.margins
+            && !self.insert
+            && !self.wrap_pending
+            && !self.app_link
+            && !self.shifted
+            && !self.graphics[0]
+            && self.top == 0
+            && self.bottom == self.rows - 1
+            && self.sync_since.is_none_or(|since| since.elapsed() > SYNC_TIMEOUT)
+    }
+
+    // ------------------------------------------------------------ what we know
+
+    /// Forget all content; positions stay as they are.
+    fn fog(&mut self) {
+        for grid in &mut self.grids {
+            for row in grid.iter_mut() {
+                row.cells.fill(BLANK);
+                row.tainted = false;
+            }
+        }
+    }
+
+    /// Forget content and the cursor's row. Row 0 is the one position that is
+    /// certain to be at or above wherever the cursor really is.
+    fn lose_track(&mut self) {
+        self.fog();
+        self.row = 0;
+        self.anchored = false;
+        for saved in &mut self.saved {
+            saved.row = 0;
+            saved.anchored = false;
+        }
+    }
+
+    fn region_is_full(&self) -> bool {
+        self.top == 0 && self.bottom == self.rows - 1
+    }
+
+    /// Vertical motion needs the margins, and without an anchor we cannot say
+    /// where they are relative to the cursor.
+    fn lost_in_region(&mut self) -> bool {
+        if !self.anchored && !self.region_is_full() {
+            self.lose_track();
+            return true;
+        }
+        false
+    }
+
+    // ------------------------------------------------------------ parser
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match self.state {
+                State::Ground => {
+                    if self.utf8_need > 0 {
+                        if (0x80..0xc0).contains(&b) {
+                            self.utf8[self.utf8_len] = b;
+                            self.utf8_len += 1;
+                            if self.utf8_len == self.utf8_need {
+                                let c = std::str::from_utf8(&self.utf8[..self.utf8_len])
+                                    .ok()
+                                    .and_then(|s| s.chars().next())
+                                    .unwrap_or('\u{fffd}');
+                                self.utf8_need = 0;
+                                self.print(c);
+                            }
+                        } else {
+                            self.utf8_need = 0;
+                            self.print('\u{fffd}');
+                            continue; // look at this byte again as a fresh one
+                        }
+                    } else {
+                        match b {
+                            0x1b => self.state = State::Esc,
+                            0x00..=0x1f | 0x7f => self.execute(b),
+                            0x20..=0x7e => self.print(b as char),
+                            0xc2..=0xdf => self.start_utf8(b, 2),
+                            0xe0..=0xef => self.start_utf8(b, 3),
+                            0xf0..=0xf4 => self.start_utf8(b, 4),
+                            _ => self.print('\u{fffd}'),
+                        }
+                    }
+                }
+                State::Esc => match b {
+                    0x1b => {}
+                    0x18 | 0x1a => self.state = State::Ground,
+                    0x00..=0x1f => self.execute(b),
+                    b'[' => {
+                        self.params.clear();
+                        self.inter.clear();
+                        self.state = State::Csi;
+                    }
+                    b']' => {
+                        self.string.clear();
+                        self.state = State::Osc;
+                    }
+                    b'P' | b'X' | b'^' | b'_' => {
+                        self.string.clear();
+                        self.string_kind = b;
+                        self.state = State::Str;
+                    }
+                    0x20..=0x2f => {
+                        self.inter.clear();
+                        self.inter.push(b);
+                        self.state = State::EscInter;
+                    }
+                    0x30..=0x7e => {
+                        self.state = State::Ground;
+                        self.esc_dispatch(0, b);
+                    }
+                    _ => self.state = State::Ground,
+                },
+                State::EscInter => match b {
+                    0x1b => self.state = State::Esc,
+                    0x18 | 0x1a => self.state = State::Ground,
+                    0x00..=0x1f => self.execute(b),
+                    0x20..=0x2f => self.inter.push(b),
+                    0x30..=0x7e => {
+                        self.state = State::Ground;
+                        self.esc_dispatch(self.inter[0], b);
+                    }
+                    _ => self.state = State::Ground,
+                },
+                State::Csi => match b {
+                    0x1b => self.state = State::Esc,
+                    0x18 | 0x1a => self.state = State::Ground,
+                    0x00..=0x1f => self.execute(b),
+                    0x30..=0x3f => self.params.push(b),
+                    0x20..=0x2f => self.inter.push(b),
+                    0x40..=0x7e => {
+                        self.state = State::Ground;
+                        self.csi_dispatch(b);
+                    }
+                    0x7f => {}
+                    _ => self.state = State::Ground,
+                },
+                State::Osc => match b {
+                    0x07 => {
+                        self.state = State::Ground;
+                        self.osc_dispatch();
+                    }
+                    0x1b => self.state = State::OscEsc,
+                    0x18 | 0x1a => self.state = State::Ground,
+                    _ => {
+                        if self.string.len() < 8192 {
+                            self.string.push(b);
+                        }
+                    }
+                },
+                State::OscEsc => {
+                    if b == b'\\' {
+                        self.state = State::Ground;
+                        self.osc_dispatch();
+                    } else {
+                        self.state = State::Esc;
+                        continue;
+                    }
+                }
+                State::Str => match b {
+                    0x1b => self.state = State::StrEsc,
+                    0x18 | 0x1a => self.state = State::Ground,
+                    _ => {
+                        if self.string.len() < 32 {
+                            self.string.push(b);
+                        }
+                    }
+                },
+                State::StrEsc => {
+                    if b == b'\\' {
+                        self.state = State::Ground;
+                        self.string_dispatch();
+                    } else {
+                        self.state = State::Esc;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn start_utf8(&mut self, first: u8, need: usize) {
+        self.utf8[0] = first;
+        self.utf8_len = 1;
+        self.utf8_need = need;
+    }
+
+    fn execute(&mut self, b: u8) {
+        match b {
+            0x08 => {
+                self.wrap_pending = false;
+                self.col = self.col.saturating_sub(1);
+            }
+            0x09 => self.tab(1),
+            0x0a..=0x0c => self.index(),
+            0x0d => {
+                self.col = 0;
+                self.wrap_pending = false;
+            }
+            0x0e => self.shifted = true,
+            0x0f => self.shifted = false,
+            _ => {}
+        }
+    }
+
+    fn tab(&mut self, count: usize) {
+        if self.custom_tabs {
+            let row = self.row;
+            self.line_mut(row).tainted = true;
+        }
+        for _ in 0..count {
+            self.col = ((self.col / 8 + 1) * 8).min(self.cols - 1);
+        }
+    }
+
+    // ------------------------------------------------------------ drawing
+
+    fn print(&mut self, c: char) {
+        let mut c = c;
+        if self.graphics[self.shifted as usize] && ('\u{5f}'..='\u{7e}').contains(&c) {
+            c = '\u{2592}'; // drawn as a line-drawing glyph, which one doesn't matter here
+        }
+        if is_width_risky(c) {
+            let row = self.row;
+            self.line_mut(row).tainted = true;
+        }
+        let Some(width) = c.width() else { return };
+        if width == 0 {
+            return;
+        }
+        if self.wrap_pending {
+            self.wrap_pending = false;
+            if self.autowrap {
+                self.col = 0;
+                self.index();
+                self.autowrapped = true;
+            }
+        }
+        if width == 2 && self.col == self.cols - 1 {
+            if !self.autowrap || self.cols < 2 {
+                return;
+            }
+            let (row, col) = (self.row, self.col);
+            self.line_mut(row).cells[col] = BLANK;
+            self.col = 0;
+            self.index();
+            self.autowrapped = true;
+        }
+
+        let (row, col, cols) = (self.row, self.col, self.cols);
+        let cell = Cell { ch: c, width: width as u8, pen: self.pen_id, link: if self.app_link { APP_LINK } else { 0 } };
+        let insert = self.insert;
+        let cells = &mut self.line_mut(row).cells;
+        if insert {
+            for _ in 0..width {
+                cells.insert(col, BLANK);
+            }
+            cells.truncate(cols);
+        }
+        cells[col] = cell;
+        if width == 2 {
+            cells[col + 1] = Cell { ch: ' ', width: 0, ..cell };
+        }
+        repair_wide(cells);
+
+        self.last_char = Some(c);
+        self.col += width;
+        if self.col >= self.cols {
+            self.col = self.cols - 1;
+            self.wrap_pending = self.autowrap;
+        }
+    }
+
+    fn erase(&mut self, row: usize, from: usize, to: usize) {
+        let cols = self.cols;
+        let line = self.line_mut(row);
+        let to = to.min(cols);
+        if from >= to {
+            return;
+        }
+        line.cells[from..to].fill(BLANK);
+        repair_wide(&mut line.cells);
+        if from == 0 && to == cols {
+            line.tainted = false;
+        }
+    }
+
+    fn scroll_up(&mut self, top: usize, bottom: usize, count: usize) {
+        let count = count.min(bottom + 1 - top);
+        let cols = self.cols;
+        let region = &mut self.grids[self.alt as usize][top..=bottom];
+        region.rotate_left(count);
+        let len = region.len();
+        for row in &mut region[len - count..] {
+            *row = Row { cells: vec![BLANK; cols], tainted: false };
+        }
+    }
+
+    fn scroll_down(&mut self, top: usize, bottom: usize, count: usize) {
+        let count = count.min(bottom + 1 - top);
+        let cols = self.cols;
+        let region = &mut self.grids[self.alt as usize][top..=bottom];
+        region.rotate_right(count);
+        for row in &mut region[..count] {
+            *row = Row { cells: vec![BLANK; cols], tainted: false };
+        }
+    }
+
+    // ------------------------------------------------------------ vertical motion
+
+    fn index(&mut self) {
+        self.wrap_pending = false;
+        if self.lost_in_region() {
+            return;
+        }
+        if self.row == self.bottom {
+            // Reaching the model's last row means the real cursor is there too.
+            self.anchored = true;
+            self.scroll_up(self.top, self.bottom, 1);
+        } else if self.row < self.rows - 1 {
+            self.row += 1;
+        }
+    }
+
+    fn reverse_index(&mut self) {
+        self.wrap_pending = false;
+        if self.lost_in_region() {
+            return;
+        }
+        if self.row == self.top {
+            if self.anchored {
+                self.scroll_down(self.top, self.bottom, 1);
+            } else {
+                self.fog();
+            }
+        } else if self.row > 0 {
+            self.row -= 1;
+        }
+    }
+
+    fn cursor_up(&mut self, count: usize) {
+        self.wrap_pending = false;
+        if self.lost_in_region() {
+            return;
+        }
+        if self.anchored {
+            let limit = if self.row >= self.top { self.top } else { 0 };
+            self.row = self.row.saturating_sub(count).max(limit);
+        } else if count <= self.row {
+            self.row -= count;
+        } else {
+            // Past the top of what we know: the real cursor may or may not have hit the edge.
+            self.fog();
+            self.row = 0;
+            self.anchored = count >= self.rows - 1;
+        }
+    }
+
+    fn cursor_down(&mut self, count: usize) {
+        self.wrap_pending = false;
+        if self.lost_in_region() {
+            return;
+        }
+        if self.anchored {
+            let limit = if self.row <= self.bottom { self.bottom } else { self.rows - 1 };
+            self.row = (self.row + count).min(limit);
+        } else {
+            // The real cursor may stop at the bottom edge before ours does.
+            self.fog();
+            self.row = (self.row + count).min(self.rows - 1);
+            self.anchored = self.row == self.rows - 1;
+        }
+    }
+
+    fn set_row(&mut self, row: usize) {
+        self.wrap_pending = false;
+        if !self.anchored {
+            self.fog();
+            self.anchored = true;
+        }
+        self.row = if self.origin {
+            (self.top + row).min(self.bottom)
+        } else {
+            row.min(self.rows - 1)
+        };
+    }
+
+    fn save_cursor(&mut self) {
+        self.saved[self.alt as usize] = Saved { row: self.row, col: self.col, pen: self.pen, anchored: self.anchored };
+    }
+
+    fn restore_cursor(&mut self) {
+        let saved = self.saved[self.alt as usize];
+        self.wrap_pending = false;
+        self.col = saved.col.min(self.cols - 1);
+        self.set_pen(saved.pen);
+        if !(saved.anchored && self.anchored) {
+            self.fog();
+            self.anchored = false;
+        }
+        self.row = saved.row.min(self.rows - 1);
+    }
+
+    fn switch_screen(&mut self, to_alt: bool, with_cursor: bool) {
+        if to_alt == self.alt {
+            return;
+        }
+        if to_alt {
+            if with_cursor {
+                self.save_cursor();
+            }
+            self.alt = true;
+            for row in 0..self.rows {
+                self.erase(row, 0, self.cols);
+            }
+        } else {
+            self.alt = false;
+            if with_cursor {
+                self.restore_cursor();
+            }
+        }
+    }
+
+    fn set_pen(&mut self, pen: Pen) {
+        self.pen = pen;
+        self.pen_id = match self.pen_ids.get(&pen) {
+            Some(id) => *id,
+            None => {
+                self.pens.push(pen);
+                let id = (self.pens.len() - 1) as u32;
+                self.pen_ids.insert(pen, id);
+                id
+            }
+        };
+    }
+
+    // ------------------------------------------------------------ dispatch
+
+    fn esc_dispatch(&mut self, inter: u8, fin: u8) {
+        match (inter, fin) {
+            (0, b'7') => self.save_cursor(),
+            (0, b'8') => self.restore_cursor(),
+            (0, b'D') => self.index(),
+            (0, b'E') => {
+                self.col = 0;
+                self.index();
+            }
+            (0, b'M') => self.reverse_index(),
+            (0, b'H') => self.custom_tabs = true,
+            (0, b'c') => {
+                // Full reset clears the display and homes the cursor.
+                let queries = self.cpr_queries;
+                *self = Screen::new(self.rows, self.cols);
+                self.cpr_queries = queries;
+                self.anchored = true;
+                for saved in &mut self.saved {
+                    saved.anchored = true;
+                }
+            }
+            (0, b'=' | b'>' | b'\\' | b'Z' | b'N' | b'O') => {}
+            (b'(', _) => self.graphics[0] = fin == b'0',
+            (b')', _) => self.graphics[1] = fin == b'0',
+            (b'*' | b'+' | b'-' | b'.' | b'/' | b' ' | b'%', _) => {}
+            _ => self.lose_track(),
+        }
+    }
+
+    fn csi_dispatch(&mut self, fin: u8) {
+        let raw = std::mem::take(&mut self.params);
+        let (private, body) = match raw.first() {
+            Some(&b) if (0x3c..=0x3f).contains(&b) => (b, &raw[1..]),
+            _ => (0, &raw[..]),
+        };
+        let params: Vec<Vec<u16>> = body
+            .split(|&b| b == b';')
+            .map(|p| {
+                p.split(|&b| b == b':')
+                    .map(|digits| {
+                        digits.iter().fold(0u16, |n, &d| n.saturating_mul(10).saturating_add((d as u16).saturating_sub(48)))
+                    })
+                    .collect()
+            })
+            .collect();
+        let arg = |i: usize, default: usize| match params.get(i).and_then(|p| p.first()) {
+            Some(&v) if v != 0 => v as usize,
+            _ => default,
+        };
+        let inter = self.inter.first().copied().unwrap_or(0);
+        let (row, col, rows, cols) = (self.row, self.col, self.rows, self.cols);
+
+        match (private, inter, fin) {
+            (0, 0, b'A') => self.cursor_up(arg(0, 1)),
+            (0, 0, b'B' | b'e') => self.cursor_down(arg(0, 1)),
+            (0, 0, b'C' | b'a') => {
+                self.col = (col + arg(0, 1)).min(cols - 1);
+                self.wrap_pending = false;
+            }
+            (0, 0, b'D') => {
+                self.col = col.saturating_sub(arg(0, 1));
+                self.wrap_pending = false;
+            }
+            (0, 0, b'E') => {
+                self.cursor_down(arg(0, 1));
+                self.col = 0;
+            }
+            (0, 0, b'F') => {
+                self.cursor_up(arg(0, 1));
+                self.col = 0;
+            }
+            (0, 0, b'G' | b'`') => {
+                self.col = (arg(0, 1) - 1).min(cols - 1);
+                self.wrap_pending = false;
+            }
+            (0, 0, b'H' | b'f') => {
+                self.set_row(arg(0, 1) - 1);
+                self.col = (arg(1, 1) - 1).min(cols - 1);
+            }
+            (0, 0, b'd') => self.set_row(arg(0, 1) - 1),
+            (0, 0, b'I') => self.tab(arg(0, 1)),
+            (0, 0, b'Z') => {
+                for _ in 0..arg(0, 1) {
+                    self.col = self.col.saturating_sub(1) / 8 * 8;
+                }
+                self.wrap_pending = false;
+            }
+            (0 | b'?', 0, b'J') => match arg(0, 0) {
+                0 => {
+                    self.erase(row, col, cols);
+                    for r in row + 1..rows {
+                        self.erase(r, 0, cols);
+                    }
+                }
+                1 => {
+                    for r in 0..row {
+                        self.erase(r, 0, cols);
+                    }
+                    self.erase(row, 0, col + 1);
+                }
+                2 => {
+                    for r in 0..rows {
+                        self.erase(r, 0, cols);
+                    }
+                }
+                _ => {}
+            },
+            (0 | b'?', 0, b'K') => match arg(0, 0) {
+                0 => self.erase(row, col, cols),
+                1 => self.erase(row, 0, col + 1),
+                2 => self.erase(row, 0, cols),
+                _ => {}
+            },
+            (0, 0, b'L' | b'M') => {
+                self.wrap_pending = false;
+                if !self.anchored {
+                    self.fog();
+                } else if (self.top..=self.bottom).contains(&row) {
+                    if fin == b'L' {
+                        self.scroll_down(row, self.bottom, arg(0, 1));
+                    } else {
+                        self.scroll_up(row, self.bottom, arg(0, 1));
+                    }
+                }
+                self.col = 0;
+            }
+            (0, 0, b'S') => {
+                if self.anchored {
+                    self.scroll_up(self.top, self.bottom, arg(0, 1));
+                } else {
+                    self.fog();
+                }
+            }
+            (0, 0, b'T') if params.len() <= 1 => {
+                if self.anchored {
+                    self.scroll_down(self.top, self.bottom, arg(0, 1));
+                } else {
+                    self.fog();
+                }
+            }
+            (0, 0, b'P') => {
+                let count = arg(0, 1).min(cols - col);
+                let cells = &mut self.line_mut(row).cells;
+                cells.drain(col..col + count);
+                cells.resize(cols, BLANK);
+                repair_wide(cells);
+            }
+            (0, 0, b'@') => {
+                let count = arg(0, 1).min(cols - col);
+                let cells = &mut self.line_mut(row).cells;
+                for _ in 0..count {
+                    cells.insert(col, BLANK);
+                }
+                cells.truncate(cols);
+                repair_wide(cells);
+            }
+            (0, 0, b'X') => self.erase(row, col, col + arg(0, 1)),
+            (0, 0, b'b') => {
+                if let Some(c) = self.last_char {
+                    for _ in 0..arg(0, 1).min(rows * cols) {
+                        self.print(c);
+                    }
+                }
+            }
+            (0, 0, b'm') => self.sgr(&params),
+            (0, 0, b'r') => {
+                let top = arg(0, 1) - 1;
+                let bottom = arg(1, rows) - 1;
+                if top < bottom && bottom < rows {
+                    self.top = top;
+                    self.bottom = bottom;
+                    self.col = 0;
+                    self.set_row(0);
+                }
+            }
+            (0, 0, b's') if body.is_empty() => self.save_cursor(),
+            (0, 0, b'u') if body.is_empty() => self.restore_cursor(),
+            (0, 0, b'h' | b'l') => {
+                if params.iter().any(|p| p.first() == Some(&4)) {
+                    self.insert = fin == b'h';
+                }
+            }
+            (0, 0, b'n') => {
+                if arg(0, 0) == 6 {
+                    self.cpr_queries += 1;
+                }
+            }
+            (0, 0, b'g') => self.custom_tabs = true,
+            (0, 0, b'c' | b't' | b'q' | b'i' | b'x' | b's' | b'u' | b'T') => {}
+            (b'?', 0, b'h' | b'l') => {
+                for p in &params {
+                    self.private_mode(p.first().copied().unwrap_or(0), fin == b'h');
+                }
+            }
+            (b'?', 0, b'r') if params.iter().any(|p| matches!(p.first(), Some(6 | 47 | 69 | 1047 | 1049))) => {
+                self.lose_track()
+            }
+            (b'?' | b'>' | b'=' | b'<', _, _) => {}
+            (0, b'!', b'p') => {
+                // Soft reset: modes back to defaults, cursor and content untouched.
+                self.set_pen(Pen::default());
+                self.insert = false;
+                self.origin = false;
+                self.graphics = [false; 2];
+                self.shifted = false;
+                self.top = 0;
+                self.bottom = rows - 1;
+                self.saved[self.alt as usize] = Saved { row: 0, col: 0, pen: Pen::default(), anchored: true };
+            }
+            (0, b' ', b'q') | (0, b'$', b'p') | (0, b'"', b'q' | b'p') => {}
+            _ => self.lose_track(),
+        }
+        self.inter.clear();
+    }
+
+    fn private_mode(&mut self, mode: u16, on: bool) {
+        match mode {
+            6 => {
+                self.origin = on;
+                self.col = 0;
+                self.set_row(0);
+            }
+            7 => self.autowrap = on,
+            69 => self.margins = on,
+            47 | 1047 => self.switch_screen(on, false),
+            1048 => {
+                if on {
+                    self.save_cursor()
+                } else {
+                    self.restore_cursor()
+                }
+            }
+            1049 => self.switch_screen(on, true),
+            2026 => self.sync_since = on.then(Instant::now),
+            3 => self.lose_track(),
+            _ => {
+                if let Some(bit) = mouse_bit(mode) {
+                    self.mouse = if on { self.mouse | bit } else { self.mouse & !bit };
+                }
+            }
+        }
+    }
+
+    fn sgr(&mut self, params: &[Vec<u16>]) {
+        let mut pen = self.pen;
+        let mut i = 0;
+        while i < params.len() {
+            let p = &params[i];
+            let code = p.first().copied().unwrap_or(0);
+            match code {
+                0 => pen = Pen::default(),
+                1 => pen.flags |= BOLD,
+                2 => pen.flags |= DIM,
+                3 => pen.flags |= ITALIC,
+                4 => pen.underline = p.get(1).map_or(1, |&style| style.min(5) as u8),
+                5 | 6 => pen.flags |= BLINK,
+                7 => pen.flags |= INVERSE,
+                8 => pen.flags |= HIDDEN,
+                9 => pen.flags |= STRIKE,
+                21 => pen.underline = 2,
+                22 => pen.flags &= !(BOLD | DIM),
+                23 => pen.flags &= !ITALIC,
+                24 => pen.underline = 0,
+                25 => pen.flags &= !BLINK,
+                27 => pen.flags &= !INVERSE,
+                28 => pen.flags &= !HIDDEN,
+                29 => pen.flags &= !STRIKE,
+                30..=37 => pen.fg = Color::Basic((code - 30) as u8),
+                39 => pen.fg = Color::Default,
+                40..=47 => pen.bg = Color::Basic((code - 40) as u8),
+                49 => pen.bg = Color::Default,
+                53 => pen.flags |= OVERLINE,
+                55 => pen.flags &= !OVERLINE,
+                59 => pen.ul = Color::Default,
+                90..=97 => pen.fg = Color::Basic((code - 90 + 8) as u8),
+                100..=107 => pen.bg = Color::Basic((code - 100 + 8) as u8),
+                38 | 48 | 58 => {
+                    // Either "38:2::r:g:b" in one parameter or "38;2;r;g;b" spread over several.
+                    let spec: Vec<u16> = if p.len() > 1 {
+                        p[1..].to_vec()
+                    } else {
+                        let rest: Vec<u16> = params[i + 1..].iter().map(|q| q.first().copied().unwrap_or(0)).collect();
+                        let used = match rest.first() {
+                            Some(5) => 2,
+                            Some(2) => 4,
+                            _ => rest.len(),
+                        };
+                        i += used.min(rest.len());
+                        rest[..used.min(rest.len())].to_vec()
+                    };
+                    let color = match spec.as_slice() {
+                        [5, n, ..] => Some(Color::Indexed(*n as u8)),
+                        [2, r, g, b] => Some(Color::Rgb(*r as u8, *g as u8, *b as u8)),
+                        [2, _, r, g, b, ..] => Some(Color::Rgb(*r as u8, *g as u8, *b as u8)),
+                        _ => None,
+                    };
+                    if let Some(color) = color {
+                        match code {
+                            38 => pen.fg = color,
+                            48 => pen.bg = color,
+                            _ => pen.ul = color,
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        self.set_pen(pen);
+    }
+
+    fn osc_dispatch(&mut self) {
+        let text = std::mem::take(&mut self.string);
+        let mut parts = text.splitn(2, |&b| b == b';');
+        let number = parts.next().unwrap_or(&[]);
+        let rest = parts.next().unwrap_or(&[]);
+        match number {
+            b"8" => {
+                let uri = rest.splitn(2, |&b| b == b';').nth(1).unwrap_or(&[]);
+                self.app_link = !uri.is_empty();
+            }
+            // Inline images move the cursor by an amount we cannot compute.
+            b"1337" if rest.starts_with(b"File=") => self.lose_track(),
+            _ => {}
+        }
+    }
+
+    fn string_dispatch(&mut self) {
+        let head = std::mem::take(&mut self.string);
+        let draws_image = match self.string_kind {
+            // Kitty graphics.
+            b'_' => head.first() == Some(&b'G'),
+            // Sixel: a DCS whose final byte is 'q' with no intermediates.
+            b'P' => head
+                .iter()
+                .find(|b| !(0x30..=0x3f).contains(*b))
+                .is_some_and(|&b| b == b'q'),
+            _ => false,
+        };
+        if draws_image {
+            self.lose_track();
+        }
+    }
+}
+
+fn mouse_bit(mode: u16) -> Option<u8> {
+    [9, 1000, 1002, 1003, 1005, 1006, 1015, 1016].iter().position(|&m| m == mode).map(|i| 1 << i)
+}
+
+/// Characters that some terminals draw one cell wide and others two, or that
+/// merge with their neighbours into a single glyph.
+fn is_width_risky(c: char) -> bool {
+    matches!(c,
+        '\u{200b}'..='\u{200f}'      // zero-width space, joiners, direction marks
+        | '\u{20e3}'                 // combining keycap
+        | '\u{fe00}'..='\u{fe0f}'    // variation selectors
+        | '\u{fffd}'
+        | '\u{1f1e6}'..='\u{1f1ff}'  // regional indicators (flags)
+        | '\u{1f3fb}'..='\u{1f3ff}'  // skin tone modifiers
+        | '\u{e0000}'..='\u{e0fff}'  // tags and more variation selectors
+    )
+}
+
+/// Blank out any half of a wide character that lost its other half.
+fn repair_wide(cells: &mut [Cell]) {
+    for i in 0..cells.len() {
+        let orphan_head = cells[i].width == 2 && cells.get(i + 1).is_none_or(|next| next.width != 0);
+        let orphan_tail = cells[i].width == 0 && (i == 0 || cells[i - 1].width != 2);
+        if orphan_head || orphan_tail {
+            cells[i] = BLANK;
+        }
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn text(screen: &Screen, row: usize) -> String {
+        let line: String = screen.line(row).cells.iter().filter(|c| c.width != 0).map(|c| c.ch).collect();
+        line.trim_end().to_string()
+    }
+
+    fn anchored(rows: usize, cols: usize) -> Screen {
+        let mut screen = Screen::new(rows, cols);
+        screen.set_cursor(0, 0);
+        screen
+    }
+
+    /// Feed the same output to our model and to the vt100 crate, comparing what each
+    /// shows after every step. Ours gets it a byte at a time, so that a sequence split
+    /// across reads is handled the same as a whole one.
+    pub fn assert_matches_vt100<S: AsRef<[u8]>>(steps: &[S], rows: usize, cols: usize) {
+        let mut ours = anchored(rows, cols);
+        let mut theirs = vt100::Parser::new(rows as u16, cols as u16, 0);
+        for (n, step) in steps.iter().enumerate() {
+            for byte in step.as_ref() {
+                ours.feed(&[*byte]);
+            }
+            theirs.process(step.as_ref());
+            assert!(ours.anchored, "lost track at step {n}");
+            let expect: Vec<String> = theirs.screen().rows(0, cols as u16).map(|r| r.trim_end().to_string()).collect();
+            for (row, want) in expect.iter().enumerate() {
+                assert_eq!(&text(&ours, row), want, "row {row} differs after step {n}");
+            }
+            // vt100 reports a cursor waiting to wrap as one column past the edge.
+            let (row, col) = theirs.screen().cursor_position();
+            let ours_at = (ours.row, ours.col + ours.wrap_pending as usize);
+            assert_eq!(ours_at, (row as usize, col as usize), "cursor differs after step {n}");
+        }
+    }
+
+    #[test]
+    fn plain_text_wraps_and_scrolls_like_a_terminal() {
+        let lines: Vec<String> = (0..40).map(|i| format!("line {i} {}\r\n", "x".repeat(i * 3))).collect();
+        assert_matches_vt100(&lines, 10, 40);
+    }
+
+    #[test]
+    fn cursor_moves_erases_and_regions_match() {
+        assert_matches_vt100(
+            &[
+                "\x1b[2J\x1b[H",
+                "top\r\nsecond\r\nthird\r\nfourth\r\nfifth",
+                "\x1b[2;3Hxx\x1b[K",
+                "\x1b[3;1H\x1b[2Kgone",
+                "\x1b[5;10Hfar\x1b[1K",
+                // vt100 leaves the cursor at the region's top after setting margins;
+                // terminals home it. Position explicitly so both agree.
+                "\x1b[2;4r\x1b[4;1H",
+                "a\nb\nc\nd",
+                "\x1b[2;1H\x1bM\x1bMtop of region",
+                "\x1b[r\x1b[8;1Hbelow",
+                "\x1b[3;1H\x1b[2Lins",
+                "\x1b[1;1H\x1b[Mdel",
+                "\x1b[6;6Habcdef\x1b[4D\x1b[2P\x1b[1@Z",
+                "\x1b[7;1Hwide\u{d55c}\u{ae00}!\x1b[3D\x1b[X",
+                "\x1b[9;1H12345\x1b[2S",
+                "\x1b[1T",
+                "\x1b7\x1b[1;20Hsaved\x1b8back",
+                "\x1b[1;1H\x1bM\x1bMup",
+                "\x1b[99B\ndown\n!",
+                "\x1b[5;28Hwraps at the edge\x1b[1J",
+                "\x1b[10;29H\u{d55c}\u{ae00}\x1b[0J",
+                "\x1b[4;4H\x1b[2C\x1b[3A\x1b[1Bline\x1b[7G\x1b[2dvpa",
+                "\tt\tt",
+            ],
+            10,
+            30,
+        );
+    }
+
+    #[test]
+    fn index_and_next_line_escapes_scroll_like_a_line_feed() {
+        // vt100 implements none of these, so compare against their plain equivalents.
+        let mut escapes = anchored(3, 20);
+        escapes.feed(b"a\x1bDb\x1bEc\x1bDd\x1b[2Fe\x1b[Ef");
+        let mut feeds = anchored(3, 20);
+        feeds.feed(b"a\nb\r\nc\nd\x1b[2A\re\x1b[1B\rf");
+        for row in 0..3 {
+            assert_eq!(text(&escapes, row), text(&feeds, row));
+        }
+        assert_eq!(escapes.cursor(), feeds.cursor());
+
+        let mut tabs = anchored(3, 40);
+        tabs.feed(b"\tt\tt\x1b[2Z\x1b[Ix");
+        assert_eq!(text(&tabs, 0), format!("{0}t{1}x", " ".repeat(8), " ".repeat(7)));
+    }
+
+    #[test]
+    fn repeat_matches_printing_the_character_again() {
+        let mut repeated = anchored(4, 20);
+        repeated.feed(b"ab-\x1b[5b|");
+        let mut typed = anchored(4, 20);
+        typed.feed(b"ab------|");
+        assert_eq!((text(&repeated, 0), repeated.cursor()), (text(&typed, 0), typed.cursor()));
+    }
+
+    #[test]
+    fn alternate_screen_keeps_the_main_one() {
+        assert_matches_vt100(&["main text\r\nmore", "\x1b[?1049h\x1b[2J\x1b[Halt only\x1b[5;5Hx", "\x1b[?1049l!"], 8, 20);
+    }
+
+    #[test]
+    fn sgr_round_trips_through_the_pen() {
+        let mut screen = anchored(4, 40);
+        screen.feed(b"\x1b[1;3;4:3;38;5;196;48;2;1;2;3;58:2::9:8:7mA\x1b[22;24;39;92mB\x1b[0mC");
+        let pens: Vec<String> = (0..3)
+            .map(|i| {
+                let mut out = Vec::new();
+                screen.pen_at(screen.line(0).cells[i].pen).write_sgr(&mut out);
+                String::from_utf8(out).unwrap()
+            })
+            .collect();
+        assert_eq!(pens[0], "\x1b[0;1;3;4:3;38;5;196;48;2;1;2;3;58:2::9:8:7m");
+        assert_eq!(pens[1], "\x1b[0;3;92;48;2;1;2;3;58:2::9:8:7m");
+        assert_eq!(pens[2], "\x1b[0m");
+    }
+
+    #[test]
+    fn unanchored_model_forgets_rather_than_guesses() {
+        let mut screen = Screen::new(10, 40);
+        screen.feed(b"one\r\ntwo\r\nthree");
+        assert_eq!((text(&screen, 0), screen.cursor()), ("one".into(), (2, 5)));
+
+        // Moving up within what we have seen is fine.
+        screen.feed(b"\x1b[2A");
+        assert_eq!((text(&screen, 0), screen.cursor().0), ("one".into(), 0));
+
+        // Moving above it: the real cursor may have gone further than ours can.
+        screen.feed(b"\x1b[1A");
+        assert_eq!((text(&screen, 0), text(&screen, 1), screen.cursor().0), ("".into(), "".into(), 0));
+
+        // A relative move down may be cut short by the real bottom edge.
+        screen.feed(b"a\r\nb\x1b[1Bc");
+        assert_eq!((text(&screen, 0), text(&screen, 2)), ("".into(), " c".into()));
+
+        // An absolute position makes rows exact again, but old content was never placed.
+        screen.feed(b"\x1b[5;1Hfive");
+        assert!(screen.anchored);
+        assert_eq!((text(&screen, 2), text(&screen, 4)), ("".into(), "five".into()));
+    }
+
+    #[test]
+    fn resize_and_unknown_sequences_lose_track() {
+        let mut screen = anchored(10, 40);
+        screen.feed(b"\x1b[5;1Hhello");
+        screen.resize(12, 50);
+        assert_eq!((screen.cursor().0, screen.anchored, text(&screen, 4)), (0, false, "".into()));
+
+        let mut screen = anchored(10, 40);
+        screen.feed(b"\x1b[5;1Hhello\x1b[1;1;2;2;3;3$v");
+        assert_eq!((screen.cursor().0, screen.anchored, text(&screen, 4)), (0, false, "".into()));
+    }
+
+    #[test]
+    fn width_risky_characters_taint_their_row() {
+        let mut screen = anchored(4, 40);
+        screen.feed("ok \u{d55c}\u{ae00} \u{1f680}\r\n\u{2714}\u{fe0f} done".as_bytes());
+        assert!(!screen.line(0).tainted);
+        assert!(screen.line(1).tainted);
+        screen.feed(b"\x1b[2K");
+        assert!(!screen.line(1).tainted);
+    }
+
+    #[test]
+    fn patching_waits_for_a_safe_moment() {
+        let mut screen = anchored(4, 40);
+        assert!(screen.can_patch());
+        for (bytes, safe) in [
+            (&b"\x1b[3"[..], false),
+            (b"8m", true),
+            (b"\xed\x95", false),
+            (b"\x9c", true),
+            (b"\x1b]8;;https://example.com\x07", false),
+            (b"\x1b]8;;\x07", true),
+            (b"\x1b[?2026h", false),
+            (b"\x1b[?2026l", true),
+            (b"\x1b[2;3r", false),
+            (b"\x1b[r", true),
+        ] {
+            screen.feed(bytes);
+            assert_eq!(screen.can_patch(), safe, "after {bytes:?}");
+        }
+    }
+}

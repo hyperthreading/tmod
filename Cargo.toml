@@ -1,0 +1,18 @@
+[package]
+name = "ptyopt"
+version = "0.1.0"
+edition = "2021"
+description = "Run a terminal program with its width capped at a fixed number of columns"
+
+[dependencies]
+libc = "0.2"
+unicode-width = "0.2"
+
+[dev-dependencies]
+vt100 = "0.15"
+
+[profile.release]
+opt-level = 2
+lto = true
+strip = true
+panic = "abort"
