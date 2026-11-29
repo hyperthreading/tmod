@@ -92,6 +92,18 @@ impl Pen {
         s.push('m');
         out.extend_from_slice(s.as_bytes());
     }
+
+    /// Append the SGR sequence that selects this pen's background and changes nothing else.
+    pub fn write_background(&self, out: &mut Vec<u8>) {
+        let s = match self.bg {
+            Color::Default => "\x1b[49m".to_string(),
+            Color::Basic(n) if n < 8 => format!("\x1b[{}m", 40 + n),
+            Color::Basic(n) => format!("\x1b[{}m", 100 + n - 8),
+            Color::Indexed(n) => format!("\x1b[48;5;{n}m"),
+            Color::Rgb(r, g, b) => format!("\x1b[48;2;{r};{g};{b}m"),
+        };
+        out.extend_from_slice(s.as_bytes());
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -167,6 +179,10 @@ pub struct Screen {
     autowrapped: bool,
     /// Mouse reporting modes the program has switched on, one bit each (see `mouse_bit`).
     mouse: u8,
+    /// Nothing is meant to be drawn from this column on (see `watch_past`).
+    edge: usize,
+    /// A row where something was drawn at or past `edge` since this was last asked.
+    spilled: Option<usize>,
 
     state: State,
     utf8: [u8; 4],
@@ -213,6 +229,8 @@ impl Screen {
             cpr_queries: 0,
             autowrapped: false,
             mouse: 0,
+            edge: usize::MAX,
+            spilled: None,
             state: State::Ground,
             utf8: [0; 4],
             utf8_len: 0,
@@ -272,6 +290,23 @@ impl Screen {
     /// Whether a character has wrapped to the next row since this was last asked.
     pub fn take_autowrapped(&mut self) -> bool {
         std::mem::take(&mut self.autowrapped)
+    }
+
+    /// Take note whenever something is drawn in column `edge` or further right.
+    pub fn watch_past(&mut self, edge: usize) {
+        self.edge = edge;
+    }
+
+    /// The row where something was drawn past the watched edge since this was last asked.
+    pub fn take_spill(&mut self) -> Option<usize> {
+        self.spilled.take()
+    }
+
+    /// Characters were pushed to the right on `row`: did any end up past the watched edge?
+    fn note_spill(&mut self, row: usize) {
+        if self.edge < self.cols && self.line(row).cells[self.edge..].iter().any(|cell| *cell != BLANK) {
+            self.spilled = Some(row);
+        }
     }
 
     pub fn on_alternate_screen(&self) -> bool {
@@ -584,6 +619,11 @@ impl Screen {
             cells[col + 1] = Cell { ch: ' ', width: 0, ..cell };
         }
         repair_wide(cells);
+        if insert {
+            self.note_spill(row);
+        } else if col + width > self.edge {
+            self.spilled = Some(row);
+        }
 
         self.last_char = Some(c);
         self.col += width;
@@ -913,6 +953,7 @@ impl Screen {
                 }
                 cells.truncate(cols);
                 repair_wide(cells);
+                self.note_spill(row);
             }
             (0, 0, b'X') => self.erase(row, col, col + arg(0, 1)),
             (0, 0, b'b') => {

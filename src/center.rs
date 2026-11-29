@@ -19,6 +19,8 @@
 //! * text that reaches the program's right edge, which the terminal would let run on into
 //!   the margin: the line break the program expects is made here;
 //! * erasing a line in a background color, which would paint the margins too;
+//! * characters pushed past the program's right edge by an insertion, which a terminal
+//!   that wide would have dropped: they are erased as soon as the model shows them there;
 //! * rectangular area operations, which name columns without moving the cursor.
 
 use crate::screen::Screen;
@@ -150,10 +152,12 @@ impl Center {
         }
         self.settle(false, outer, out);
         if self.left == 0 {
+            outer.watch_past(usize::MAX);
             send(piece, outer, out);
             self.settle(false, outer, out);
             return;
         }
+        outer.watch_past(self.left + self.width);
         match piece[0] {
             0x1b => match self.rewrite(piece) {
                 Some(moved) => send(&moved, outer, out),
@@ -170,7 +174,30 @@ impl Center {
         }
         // For a margin that changed in the middle of a string this piece has just ended.
         self.settle(false, outer, out);
+        if let Some(row) = outer.take_spill() {
+            self.wipe_margin(row, outer, out);
+        }
         self.pin(outer, out);
+    }
+
+    /// Something ended up to the right of the program's screen on `row`, where the program's
+    /// own terminal has no columns. Erase it, in the default background. `pin` puts the
+    /// cursor back afterwards.
+    fn wipe_margin(&self, row: usize, outer: &mut Screen, out: &mut Vec<u8>) {
+        if row != outer.cursor().0 {
+            return; // getting to another row and back is not worth the risk
+        }
+        let pen = outer.pen();
+        let colored = outer.erases_in_color();
+        let mut wipe = Vec::new();
+        if colored {
+            wipe.extend_from_slice(b"\x1b[49m");
+        }
+        wipe.extend_from_slice(format!("\x1b[{}G\x1b[K", self.left + self.width + 1).as_bytes());
+        if colored {
+            pen.write_background(&mut wipe);
+        }
+        send(&wipe, outer, out);
     }
 
     /// Put the terminal's cursor where the program's is, if it is anywhere else.
@@ -380,6 +407,36 @@ mod tests {
         ]);
         // A plain erase is passed on as it is.
         assert_eq!(one("\x1b[K\x1b[2K"), "\x1b[41G\x1b[K\x1b[2K");
+    }
+
+    #[test]
+    fn characters_pushed_out_of_the_screen_are_erased() {
+        let full = "0123456789".repeat(4);
+        assert_same_picture_however_split(&[
+            format!("\x1b[3;1H{full}\x1b[3;1H\x1b[5@"),
+            "new".to_string(),
+            // In a color: the margin stays plain, and the color is still on afterwards.
+            format!("\x1b[5;1H{full}\x1b[5;11H\x1b[1;45m\x1b[3@"),
+            "abc\x1b[0m".to_string(),
+            // A wide character pushed half way out is dropped whole.
+            format!("\x1b[7;1H{}\u{d55c}\x1b[7;1H\x1b[1@", &full[..38]),
+            // Short rows push nothing out.
+            "\x1b[9;1Hshort\x1b[9;1H\x1b[20@".to_string(),
+        ]);
+        assert_eq!(one(format!("{full}\r\x1b[2@")), format!("\x1b[41G{full}\r\x1b[41G\x1b[2@\x1b[81G\x1b[K\x1b[41G"));
+        assert_eq!(one("short\r\x1b[2@"), "\x1b[41Gshort\r\x1b[41G\x1b[2@");
+
+        // Insert mode, which the vt100 crate does not have: check our own picture of the terminal.
+        let mut center = Center::new(ROWS, WIDTH, LEFT);
+        let mut outer = Screen::new(ROWS, REAL);
+        outer.set_cursor(0, 0);
+        let mut out = Vec::new();
+        center.pin(&mut outer, &mut out);
+        center.feed(format!("{full}\r\x1b[4hINSERTED\x1b[4l").as_bytes(), &mut outer, &mut out);
+        let row = crate::screen::tests::text(&outer, 0);
+        assert_eq!(row, format!("{}INSERTED{}", " ".repeat(LEFT), &full[..32]));
+        assert_eq!(center.inner().cursor(), (0, 8));
+        assert_eq!(outer.cursor(), (0, LEFT + 8));
     }
 
     #[test]
