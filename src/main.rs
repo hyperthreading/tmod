@@ -12,11 +12,15 @@
 //! With `--center` the output is no longer untouched: cursor positions are
 //! moved over so the program's screen sits in the middle (see `center`), and
 //! the mouse and cursor positions the terminal reports are moved back.
+//!
+//! And one kind of report is rewritten: what the program tells the terminal about
+//! starting it again is told again about this process (see `resume`).
 
 mod center;
 #[cfg(all(test, feature = "ghostty"))]
 mod ghostty;
 mod links;
+mod resume;
 mod screen;
 
 use std::ffi::{CString, OsString};
@@ -67,7 +71,7 @@ When stdin or stdout is not a terminal, COMMAND is run directly.
 ";
 
 fn main() {
-    let Options { cols, links, center, command } = parse_args();
+    let Options { cols, links, center, ahead, command } = parse_args();
 
     // An inherited COLUMNS/LINES would override what the child reads from its pty.
     std::env::remove_var("COLUMNS");
@@ -85,7 +89,7 @@ fn main() {
     if cfg!(target_os = "macos") && lacks_locale(|name| std::env::var_os(name)) {
         std::env::set_var("LC_CTYPE", "UTF-8");
     }
-    std::process::exit(run(cols, links, center, &argv));
+    std::process::exit(run(cols, links, center, &ahead, &argv));
 }
 
 /// True when nothing says which character encoding to use (LC_ALL, LC_CTYPE and LANG are
@@ -101,6 +105,8 @@ struct Options {
     cols: u16,
     links: bool,
     center: bool,
+    /// How this program was started, up to the command.
+    ahead: Vec<OsString>,
     command: Vec<OsString>,
 }
 
@@ -172,7 +178,9 @@ fn parse_args() -> Options {
         eprint!("{USAGE}");
         std::process::exit(2);
     }
-    Options { cols, links, center, command }
+    let mut ahead: Vec<OsString> = std::env::args_os().collect();
+    ahead.truncate(ahead.len() - command.len());
+    Options { cols, links, center, ahead, command }
 }
 
 fn die(msg: &str) -> ! {
@@ -603,7 +611,7 @@ fn set_child_size(master: libc::c_int, size: libc::winsize, nudged: bool) {
     unsafe { libc::ioctl(master, libc::TIOCSWINSZ, &told) };
 }
 
-fn run(max_cols: u16, want_links: bool, want_center: bool, argv: &[CString]) -> i32 {
+fn run(max_cols: u16, want_links: bool, want_center: bool, ahead: &[OsString], argv: &[CString]) -> i32 {
     let mut saved_termios: libc::termios = unsafe { std::mem::zeroed() };
     if unsafe { libc::tcgetattr(0, &mut saved_termios) } != 0 {
         exec(argv);
@@ -648,6 +656,14 @@ fn run(max_cols: u16, want_links: bool, want_center: bool, argv: &[CString]) -> 
         }
     }
 
+    // The terminal's token is for us. The program reports to us, with a token of ours,
+    // or to nobody.
+    let mut resume = resume::Relay::for_this_program(ahead);
+    match &resume {
+        Some(relay) => std::env::set_var(resume::TOKEN_VAR, relay.token()),
+        None => std::env::remove_var(resume::TOKEN_VAR),
+    }
+
     let mut master: libc::c_int = -1;
     let pid = unsafe {
         libc::forkpty(
@@ -669,6 +685,9 @@ fn run(max_cols: u16, want_links: bool, want_center: bool, argv: &[CString]) -> 
             }
         }
         exec(argv);
+    }
+    if let Some(relay) = &mut resume {
+        relay.set_child(pid as u32);
     }
     unsafe {
         libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
@@ -790,6 +809,10 @@ fn run(max_cols: u16, want_links: bool, want_center: bool, argv: &[CString]) -> 
             let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut _, buf.len()) };
             if n > 0 {
                 let data = &buf[..n as usize];
+                let data = match &mut resume {
+                    Some(relay) => relay.pass(data),
+                    None => data,
+                };
                 let sent = match &mut view {
                     // A read this full means the program had more to say than fitted.
                     Some(v) => v.show(data, data.len() >= PTY_BLOCK),
@@ -859,6 +882,13 @@ fn run(max_cols: u16, want_links: bool, want_center: bool, argv: &[CString]) -> 
         }
     }
 
+    let rest = resume.as_mut().map_or(Vec::new(), |relay| relay.rest());
+    if !rest.is_empty() {
+        match &mut view {
+            Some(v) => v.show(&rest, false),
+            None => write_all(1, &rest),
+        };
+    }
     if let Some(v) = &mut view {
         v.flush();
         if v.dirty {

@@ -3,9 +3,12 @@
 
     cargo build --release && python3 tests/e2e.py
 """
+import base64
 import fcntl
+import hashlib
 import os
 import pty
+import re
 import select
 import signal
 import struct
@@ -416,6 +419,45 @@ def test_missing_locale_gets_utf8_on_macos():
             os.environ.pop(name, None)
             if value is not None:
                 os.environ[name] = value
+
+
+TOKEN = "the-terminals-own-token"
+REPORT = (
+    "import base64, hashlib, os, sys, time; "
+    "argv = ','.join(base64.b64encode(a.encode()).decode() for a in ['prog', '--resume', 'abc']); "
+    "said = 'pid=%d:time=%d:argv=%s' % (os.getpid(), time.time(), argv); "
+    "mac = hashlib.sha256((said + ':' + os.environ['OSC7577_TOKEN']).encode()).hexdigest(); "
+    "sys.stdout.write('one\\x1b]7577;%s:mac=%s\\x1b\\\\two' % (said, mac)); sys.stdout.flush()"
+)
+
+
+def test_resume_report_is_made_about_tmod():
+    for args in (["--no-links"], [], ["--center"]):
+        os.environ["OSC7577_TOKEN"] = TOKEN
+        t = Term([*args, "-c", "80", *py(REPORT)], cursor_reply=b"\x1b[1;1R")
+        del os.environ["OSC7577_TOKEN"]
+        assert t.wait() == 0
+        found = re.findall(rb"\x1b\]7577;((pid=(\d+):time=\d+:argv=([^:]*)):mac=([0-9a-f]{64}))\x1b\\", t.out)
+        assert len(found) == 1 and t.out.count(b"\x1b]7577;") == 1, (args, t.out)
+        _, said, pid, argv, mac = found[0]
+        assert int(pid) == t.pid, (args, t.out)
+        words = [base64.b64decode(word).decode() for word in argv.split(b",")]
+        assert words == [BIN, *args, "-c", "80", "prog", "--resume", "abc"], (args, words)
+        assert mac.decode() == hashlib.sha256(said + b":" + TOKEN.encode()).hexdigest(), (args, t.out)
+        rest = re.sub(rb"\x1b\]7577;[^\x1b]*\x1b\\", b"", t.out)
+        assert b"onetwo" in rest and TOKEN.encode() not in t.out, (args, t.out)
+
+
+def test_the_program_never_sees_the_terminals_token():
+    code = "import os; print('token:', os.environ.get('OSC7577_TOKEN', 'none') == '%s', len(os.environ.get('OSC7577_TOKEN', '')))" % TOKEN
+    for token, seen in ((TOKEN, b"token: False 22"), ("not one", b"token: False 0"), (None, b"token: False 0")):
+        os.environ.pop("OSC7577_TOKEN", None)
+        if token:
+            os.environ["OSC7577_TOKEN"] = token
+        t = Term(["--no-links", *py(code)])
+        os.environ.pop("OSC7577_TOKEN", None)
+        assert t.wait() == 0
+        assert seen in t.out, (token, t.out)
 
 
 def test_pipes_bypass_the_pty():
