@@ -186,6 +186,55 @@ def test_signals_move_a_centered_program():
     assert t.wait() == 0
 
 
+SHOW_SIZE = (
+    "import os, signal, sys\n"
+    "def show(*_):\n"
+    "    s = os.get_terminal_size(); sys.stdout.write(f'\\rsize={s.columns}x{s.lines};'); sys.stdout.flush()\n"
+    "signal.signal(signal.SIGWINCH, show)\n"
+    "show()\n"
+    "sys.stdin.readline()\n"
+)
+
+
+def signal_and_read(t, sig, want):
+    t.out = b""
+    os.kill(t.pid, sig)
+    t.read_until(want)
+
+
+def test_a_signal_lifts_the_cap_and_puts_it_back():
+    t = Term(["-c", "85", "--no-links", *py(SHOW_SIZE)], cols=118)
+    t.read_until(b"size=85x50;")
+    signal_and_read(t, signal.SIGURG, b"size=118x50;")
+    # The whole width follows the window, and so does the cap when it is back.
+    t.out = b""
+    t.resize(140, 40)
+    t.read_until(b"size=140x40;")
+    signal_and_read(t, signal.SIGURG, b"size=85x40;")
+    # Wider changes nothing at the whole width; the cap comes back as it was.
+    signal_and_read(t, signal.SIGURG, b"size=140x40;")
+    os.kill(t.pid, signal.SIGUSR1)
+    time.sleep(0.3)
+    signal_and_read(t, signal.SIGURG, b"size=85x40;")
+    # Narrower at the whole width is a step in from the terminal's edge, and the new cap.
+    signal_and_read(t, signal.SIGURG, b"size=140x40;")
+    signal_and_read(t, signal.SIGUSR2, b"size=130x40;")
+    signal_and_read(t, signal.SIGURG, b"size=140x40;")
+    signal_and_read(t, signal.SIGURG, b"size=130x40;")
+    t.send(b"\r")
+    assert t.wait() == 0
+
+
+def test_a_lifted_cap_leaves_no_margin():
+    t = Term(["-c", "80", "--center", "--no-links", *py(SHOW_SIZE)], cursor_reply=b"\x1b[1;1R")
+    t.read_until(b"\x1b[61Gsize=80x50;")
+    signal_and_read(t, signal.SIGURG, b"size=200x50;")
+    assert b"\x1b[61G" not in t.out, t.out
+    signal_and_read(t, signal.SIGURG, b"\x1b[61Gsize=80x50;")
+    t.send(b"\r")
+    assert t.wait() == 0
+
+
 def test_exit_status():
     assert Term(["-c", "80", "sh", "-c", "exit 7"]).wait() == 7
     assert Term(["-c", "80", "sh", "-c", "kill -TERM $$"]).wait() == 128 + signal.SIGTERM

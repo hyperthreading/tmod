@@ -17,7 +17,7 @@
 //! starting it again is told again about this process (see `resume`).
 //!
 //! The width can be changed while the program runs: SIGUSR1 makes it one step wider,
-//! SIGUSR2 one step narrower.
+//! SIGUSR2 one step narrower, and SIGURG lifts the cap or puts it back.
 
 mod center;
 #[cfg(all(test, feature = "ghostty"))]
@@ -80,6 +80,7 @@ Options:
 
 While COMMAND runs, SIGUSR1 makes it 10 columns wider and SIGUSR2 10 columns
 narrower (kill -USR1 PID), between 20 columns and the terminal's width.
+SIGURG gives it the terminal's whole width, and the next one caps it again.
 
 When stdin or stdout is not a terminal, COMMAND is run directly.
 ";
@@ -265,6 +266,7 @@ fn install_signal_pipe() -> libc::c_int {
             libc::SIGQUIT,
             libc::SIGUSR1,
             libc::SIGUSR2,
+            libc::SIGURG,
         ] {
             libc::sigaction(sig, &action, std::ptr::null_mut());
         }
@@ -306,6 +308,16 @@ fn stepped(now: u16, real_cols: u16, wider: bool) -> u16 {
         if real_cols > 0 { next.min(real_cols) } else { next }
     } else {
         (now.saturating_sub(1) / WIDTH_STEP * WIDTH_STEP).max(NARROWEST).min(now)
+    }
+}
+
+/// The widest the program may be: the width chosen, or with the cap lifted (`full`) the
+/// terminal's own. A terminal that does not say how wide it is leaves the cap on.
+fn limit(chosen: u16, full: bool, real_cols: u16) -> u16 {
+    if full && real_cols > 0 {
+        real_cols
+    } else {
+        chosen
     }
 }
 
@@ -640,12 +652,15 @@ fn set_child_size(master: libc::c_int, size: libc::winsize, nudged: bool) {
     unsafe { libc::ioctl(master, libc::TIOCSWINSZ, &told) };
 }
 
-fn run(mut max_cols: u16, want_links: bool, want_center: bool, ahead: &[OsString], argv: &[CString]) -> i32 {
+fn run(mut chosen: u16, want_links: bool, want_center: bool, ahead: &[OsString], argv: &[CString]) -> i32 {
     let mut saved_termios: libc::termios = unsafe { std::mem::zeroed() };
     if unsafe { libc::tcgetattr(0, &mut saved_termios) } != 0 {
         exec(argv);
     }
     let mut real = real_winsize();
+    // SIGURG lifts the cap (`full`) and puts it back; `chosen` is the width it comes back to.
+    let mut full = false;
+    let mut max_cols = chosen;
     let mut child_size = capped(real, max_cols);
 
     let signal_fd = install_signal_pipe();
@@ -718,6 +733,7 @@ fn run(mut max_cols: u16, want_links: bool, want_center: bool, ahead: &[OsString
                 libc::SIGQUIT,
                 libc::SIGUSR1,
                 libc::SIGUSR2,
+                libc::SIGURG,
             ] {
                 libc::signal(sig, libc::SIG_DFL);
             }
@@ -798,13 +814,21 @@ fn run(mut max_cols: u16, want_links: bool, want_center: bool, ahead: &[OsString
             let n = unsafe { libc::read(signal_fd, sigs.as_mut_ptr() as *mut _, sigs.len()) };
             for &sig in &sigs[..n.max(0) as usize] {
                 match sig as libc::c_int {
-                    sig @ (libc::SIGWINCH | libc::SIGUSR1 | libc::SIGUSR2) => {
+                    sig @ (libc::SIGWINCH | libc::SIGUSR1 | libc::SIGUSR2 | libc::SIGURG) => {
                         real = real_winsize();
                         let before = child_size;
-                        if sig != libc::SIGWINCH {
-                            // A new width is a new size for the program, as a new window is.
-                            max_cols = stepped(before.ws_col, real.ws_col, sig == libc::SIGUSR1);
+                        // A new width is a new size for the program, as a new window is.
+                        match sig {
+                            libc::SIGURG => full = !full,
+                            // It is as wide as the terminal already.
+                            libc::SIGUSR1 if full => {}
+                            libc::SIGUSR1 | libc::SIGUSR2 => {
+                                full = false;
+                                chosen = stepped(before.ws_col, real.ws_col, sig == libc::SIGUSR1);
+                            }
+                            _ => {}
                         }
+                        max_cols = limit(chosen, full, real.ws_col);
                         child_size = capped(real, max_cols);
                         let moved = view.as_mut().is_some_and(|v| v.resize(real, child_size));
                         let same_size = (before.ws_row, before.ws_col) == (child_size.ws_row, child_size.ws_col);
@@ -924,6 +948,7 @@ fn run(mut max_cols: u16, want_links: bool, want_center: bool, ahead: &[OsString
             unsafe { libc::kill(libc::getpid(), libc::SIGSTOP) };
             set_termios(&raw);
             real = real_winsize();
+            max_cols = limit(chosen, full, real.ws_col);
             child_size = capped(real, max_cols);
             if let Some(v) = &mut view {
                 // The shell drew on the terminal while we were stopped.
@@ -1106,6 +1131,15 @@ mod tests {
         ] {
             assert_eq!((stepped(now, real, true), stepped(now, real, false)), (wider, narrower), "{now} of {real}");
         }
+    }
+
+    #[test]
+    fn a_lifted_cap_is_the_terminals_width() {
+        assert_eq!(limit(100, false, 200), 100);
+        assert_eq!(limit(100, true, 200), 200);
+        assert_eq!(limit(100, true, 60), 60);
+        // A terminal that does not say how wide it is.
+        assert_eq!(limit(100, true, 0), 100);
     }
 
     #[test]
