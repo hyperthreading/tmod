@@ -11,8 +11,34 @@ tmod -r claude
 ## 설치
 
 ```bash
-cargo install --path .
+cargo install --git https://github.com/hyperthreading/tmod
 ```
+
+저장소를 받아 둔 폴더에서는 `cargo install --path .`입니다.
+
+Nix로는 설치하지 않고 바로 실행하거나, 프로필에 넣습니다.
+
+```bash
+nix run github:hyperthreading/tmod -- -r claude
+```
+
+```bash
+nix profile install github:hyperthreading/tmod
+```
+
+flake로 관리하는 설정(NixOS, nix-darwin, home-manager)에서는 입력으로 받아 패키지 목록에 넣습니다.
+
+```nix
+{
+  inputs.tmod.url = "github:hyperthreading/tmod";
+  inputs.tmod.inputs.nixpkgs.follows = "nixpkgs";
+
+  # home-manager
+  home.packages = [ inputs.tmod.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+}
+```
+
+`overlays.default`를 쓰면 `pkgs.tmod`로도 받을 수 있습니다. Apple Silicon macOS와 Linux(aarch64, x86_64)용입니다.
 
 ## 사용법
 
