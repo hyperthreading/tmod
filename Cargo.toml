@@ -1,6 +1,6 @@
 [package]
 name = "tmod"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Run a terminal program with its width capped at a fixed number of columns"
 license = "MIT"
