@@ -181,3 +181,7 @@ cargo test --features ghostty
 ```bash
 cargo test --release throughput -- --ignored --nocapture
 ```
+
+## 라이선스
+
+[MIT](LICENSE)

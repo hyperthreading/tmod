@@ -3,6 +3,7 @@ name = "tmod"
 version = "0.1.0"
 edition = "2021"
 description = "Run a terminal program with its width capped at a fixed number of columns"
+license = "MIT"
 
 [features]
 # Check the screen model and the centering against Ghostty's own terminal emulation
