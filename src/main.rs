@@ -44,6 +44,10 @@ const INPUT_QUEUE_LIMIT: usize = 1 << 20;
 const PATCH_IDLE: Duration = Duration::from_millis(30);
 /// After the child exits, how long to keep collecting output it left behind.
 const EXIT_DRAIN: Duration = Duration::from_millis(100);
+/// After the child stops, how long to keep collecting what it wrote just before. That
+/// output can become readable a moment after the news of the stop (on Linux a pty hands
+/// it over a little after the write), and once we stop too it would wait for the resume.
+const STOP_DRAIN: Duration = Duration::from_millis(20);
 /// How long the terminal gets to answer the cursor position request at startup.
 const CURSOR_REPLY_WAIT: Duration = Duration::from_millis(200);
 /// How long the program is told a slightly different size, to make it redraw
@@ -736,6 +740,8 @@ fn run(mut max_cols: u16, want_links: bool, want_center: bool, ahead: &[OsString
     let mut stdin_open = true;
     let mut exit_code: Option<i32> = None;
     let mut exited_at: Option<Instant> = None;
+    // When the child stopped, until we have stopped with it.
+    let mut stopped_at: Option<Instant> = None;
     let mut last_output = Instant::now();
 
     'relay: loop {
@@ -758,6 +764,10 @@ fn run(mut max_cols: u16, want_links: bool, want_center: bool, ahead: &[OsString
         let mut wait: Option<Duration> = None;
         if let Some(at) = exited_at {
             wait = Some(EXIT_DRAIN.saturating_sub(last_output.max(at).elapsed()));
+        }
+        if let Some(at) = stopped_at {
+            let left = STOP_DRAIN.saturating_sub(at.elapsed());
+            wait = Some(wait.map_or(left, |w| w.min(left)));
         }
         if view.as_ref().is_some_and(|v| v.dirty) {
             let idle = PATCH_IDLE.saturating_sub(last_output.elapsed());
@@ -812,28 +822,17 @@ fn run(mut max_cols: u16, want_links: bool, want_center: bool, ahead: &[OsString
                             continue;
                         }
                         if libc::WIFSTOPPED(status) {
-                            // The child suspended itself (Ctrl-Z): give the terminal
-                            // back and stop too, so the shell's job control sees it.
-                            if let Some(v) = &mut view {
-                                v.flush();
-                            }
-                            set_termios(&saved_termios);
-                            unsafe { libc::kill(libc::getpid(), libc::SIGSTOP) };
-                            set_termios(&raw);
-                            real = real_winsize();
-                            child_size = capped(real, max_cols);
-                            if let Some(v) = &mut view {
-                                // The shell drew on the terminal while we were stopped.
-                                v.resize(real, child_size);
-                            }
-                            set_child_size(master, child_size, nudge_until.is_some());
-                            unsafe { libc::kill(-pid, libc::SIGCONT) };
+                            // The child suspended itself (Ctrl-Z). We stop too, once
+                            // what it wrote before stopping has been shown.
+                            stopped_at = Some(Instant::now());
                         } else if libc::WIFEXITED(status) {
                             exit_code = Some(libc::WEXITSTATUS(status));
                             exited_at = Some(Instant::now());
+                            stopped_at = None;
                         } else if libc::WIFSIGNALED(status) {
                             exit_code = Some(128 + libc::WTERMSIG(status));
                             exited_at = Some(Instant::now());
+                            stopped_at = None;
                         }
                     }
                     other => unsafe {
@@ -914,6 +913,24 @@ fn run(mut max_cols: u16, want_links: bool, want_center: bool, ahead: &[OsString
         if nudge_until.is_some_and(|until| Instant::now() >= until) {
             nudge_until = None;
             set_child_size(master, child_size, false);
+        }
+        if stopped_at.is_some_and(|at| at.elapsed() >= STOP_DRAIN) {
+            stopped_at = None;
+            // Give the terminal back and stop, so the shell's job control sees it.
+            if let Some(v) = &mut view {
+                v.flush();
+            }
+            set_termios(&saved_termios);
+            unsafe { libc::kill(libc::getpid(), libc::SIGSTOP) };
+            set_termios(&raw);
+            real = real_winsize();
+            child_size = capped(real, max_cols);
+            if let Some(v) = &mut view {
+                // The shell drew on the terminal while we were stopped.
+                v.resize(real, child_size);
+            }
+            set_child_size(master, child_size, nudge_until.is_some());
+            unsafe { libc::kill(-pid, libc::SIGCONT) };
         }
         if exited_at.is_some_and(|at| last_output.max(at).elapsed() >= EXIT_DRAIN) {
             break;
