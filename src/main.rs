@@ -15,6 +15,9 @@
 //!
 //! And one kind of report is rewritten: what the program tells the terminal about
 //! starting it again is told again about this process (see `resume`).
+//!
+//! The width can be changed while the program runs: SIGUSR1 makes it one step wider,
+//! SIGUSR2 one step narrower.
 
 mod center;
 #[cfg(all(test, feature = "ghostty"))]
@@ -31,6 +34,10 @@ use std::time::{Duration, Instant};
 const DEFAULT_COLS: u16 = 100;
 /// The width that `--reader` asks for.
 const READER_COLS: u16 = 100;
+/// How far one SIGUSR1 or SIGUSR2 moves the width, and the grid it moves along.
+const WIDTH_STEP: u16 = 10;
+/// The signals do not make the program narrower than this.
+const NARROWEST: u16 = 20;
 /// Stop reading the keyboard while this much input is still waiting for the child.
 const INPUT_QUEUE_LIMIT: usize = 1 << 20;
 /// Output must be quiet this long before wrapped URLs are re-linked.
@@ -66,6 +73,9 @@ Options:
       --no-links    Do not re-link URLs broken across rows
   -h, --help        Show this help
   -V, --version     Show the version
+
+While COMMAND runs, SIGUSR1 makes it 10 columns wider and SIGUSR2 10 columns
+narrower (kill -USR1 PID), between 20 columns and the terminal's width.
 
 When stdin or stdout is not a terminal, COMMAND is run directly.
 ";
@@ -249,6 +259,8 @@ fn install_signal_pipe() -> libc::c_int {
             libc::SIGHUP,
             libc::SIGINT,
             libc::SIGQUIT,
+            libc::SIGUSR1,
+            libc::SIGUSR2,
         ] {
             libc::sigaction(sig, &action, std::ptr::null_mut());
         }
@@ -278,6 +290,19 @@ fn capped(real: libc::winsize, max_cols: u16) -> libc::winsize {
         ws.ws_xpixel = scale(real.ws_xpixel as u32, max_cols, real.ws_col) as u16;
     }
     ws
+}
+
+/// The width to cap at after a request for one step wider or narrower than `now`, the
+/// width in use. Widths sit on multiples of the step, so a width that is not one (the
+/// terminal's own, or one asked for by number) is back on them after one request.
+fn stepped(now: u16, real_cols: u16, wider: bool) -> u16 {
+    if wider {
+        let next = (now / WIDTH_STEP).saturating_add(1).saturating_mul(WIDTH_STEP);
+        // Not past the terminal's width: the next request for narrower should show.
+        if real_cols > 0 { next.min(real_cols) } else { next }
+    } else {
+        (now.saturating_sub(1) / WIDTH_STEP * WIDTH_STEP).max(NARROWEST).min(now)
+    }
 }
 
 fn scale(pixels: u32, cols: u16, of_cols: u16) -> u32 {
@@ -611,7 +636,7 @@ fn set_child_size(master: libc::c_int, size: libc::winsize, nudged: bool) {
     unsafe { libc::ioctl(master, libc::TIOCSWINSZ, &told) };
 }
 
-fn run(max_cols: u16, want_links: bool, want_center: bool, ahead: &[OsString], argv: &[CString]) -> i32 {
+fn run(mut max_cols: u16, want_links: bool, want_center: bool, ahead: &[OsString], argv: &[CString]) -> i32 {
     let mut saved_termios: libc::termios = unsafe { std::mem::zeroed() };
     if unsafe { libc::tcgetattr(0, &mut saved_termios) } != 0 {
         exec(argv);
@@ -680,7 +705,16 @@ fn run(max_cols: u16, want_links: bool, want_center: bool, ahead: &[OsString], a
     }
     if pid == 0 {
         unsafe {
-            for sig in [libc::SIGWINCH, libc::SIGCHLD, libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
+            for sig in [
+                libc::SIGWINCH,
+                libc::SIGCHLD,
+                libc::SIGTERM,
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGUSR1,
+                libc::SIGUSR2,
+            ] {
                 libc::signal(sig, libc::SIG_DFL);
             }
         }
@@ -754,9 +788,13 @@ fn run(max_cols: u16, want_links: bool, want_center: bool, ahead: &[OsString], a
             let n = unsafe { libc::read(signal_fd, sigs.as_mut_ptr() as *mut _, sigs.len()) };
             for &sig in &sigs[..n.max(0) as usize] {
                 match sig as libc::c_int {
-                    libc::SIGWINCH => {
+                    sig @ (libc::SIGWINCH | libc::SIGUSR1 | libc::SIGUSR2) => {
                         real = real_winsize();
                         let before = child_size;
+                        if sig != libc::SIGWINCH {
+                            // A new width is a new size for the program, as a new window is.
+                            max_cols = stepped(before.ws_col, real.ws_col, sig == libc::SIGUSR1);
+                        }
                         child_size = capped(real, max_cols);
                         let moved = view.as_mut().is_some_and(|v| v.resize(real, child_size));
                         let same_size = (before.ws_row, before.ws_col) == (child_size.ws_row, child_size.ws_col);
@@ -1031,6 +1069,26 @@ mod tests {
     #[test]
     fn rewrites_a_report_between_keystrokes() {
         assert_eq!(cap(b"a\x1b[8;50;200tb\x1b[B", 80, 200), b"a\x1b[8;50;80tb\x1b[B");
+    }
+
+    #[test]
+    fn a_step_is_to_the_next_multiple_within_bounds() {
+        // (width in use, terminal's width) -> (one step wider, one step narrower)
+        for (now, real, wider, narrower) in [
+            (100, 200, 110, 90),
+            (85, 200, 90, 80),
+            (190, 200, 200, 180),
+            (195, 200, 200, 190),
+            (200, 200, 200, 190),
+            (137, 137, 137, 130),
+            (30, 200, 40, 20),
+            (20, 200, 30, 20),
+            (12, 12, 12, 12),
+            (100, 0, 110, 90),
+            (u16::MAX, 0, u16::MAX, 65530),
+        ] {
+            assert_eq!((stepped(now, real, true), stepped(now, real, false)), (wider, narrower), "{now} of {real}");
+        }
     }
 
     #[test]

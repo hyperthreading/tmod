@@ -130,6 +130,62 @@ def test_resize_is_forwarded():
     assert t.wait() == 0
 
 
+def test_signals_change_the_width():
+    code = (
+        "import os, signal, sys\n"
+        "def show(*_):\n"
+        "    s = os.get_terminal_size(); print(f'size={s.columns}x{s.lines}', flush=True)\n"
+        "signal.signal(signal.SIGWINCH, show)\n"
+        "show()\n"
+        "sys.stdin.readline()\n"
+    )
+    t = Term(["-c", "85", *py(code)], cols=118)
+    t.read_until(b"size=85x50")
+    for sig, want in [
+        (signal.SIGUSR1, b"size=90x50"),
+        (signal.SIGUSR1, b"size=100x50"),
+        (signal.SIGUSR2, b"size=90x50"),
+        (signal.SIGUSR2, b"size=80x50"),
+        (signal.SIGUSR1, b"size=90x50"),
+        (signal.SIGUSR1, b"size=100x50"),
+        (signal.SIGUSR1, b"size=110x50"),
+        # No wider than the terminal, and from there back onto the tens.
+        (signal.SIGUSR1, b"size=118x50"),
+        (signal.SIGUSR2, b"size=110x50"),
+    ]:
+        t.out = b""
+        os.kill(t.pid, sig)
+        t.read_until(want)
+    # The width asked for last holds when the window changes.
+    t.resize(300, 40)
+    t.read_until(b"size=110x40")
+    t.send(b"\r")
+    assert t.wait() == 0
+
+
+def test_signals_move_a_centered_program():
+    code = (
+        "import os, signal, sys\n"
+        "def show(*_):\n"
+        "    s = os.get_terminal_size(); sys.stdout.write(f'\\rsize={s.columns}x{s.lines};'); sys.stdout.flush()\n"
+        "signal.signal(signal.SIGWINCH, show)\n"
+        "show()\n"
+        "sys.stdin.readline()\n"
+    )
+    t = Term(["-c", "80", "--center", "--no-links", *py(code)], cursor_reply=b"\x1b[1;1R")
+    t.read_until(b"\x1b[61Gsize=80x50;")
+    os.kill(t.pid, signal.SIGUSR1)
+    t.read_until(b"\x1b[56Gsize=90x50;")
+    # One at a time: two of the same signal sent together arrive as one.
+    t.out = b""
+    os.kill(t.pid, signal.SIGUSR2)
+    t.read_until(b"\x1b[61Gsize=80x50;")
+    os.kill(t.pid, signal.SIGUSR2)
+    t.read_until(b"\x1b[66Gsize=70x50;")
+    t.send(b"\r")
+    assert t.wait() == 0
+
+
 def test_exit_status():
     assert Term(["-c", "80", "sh", "-c", "exit 7"]).wait() == 7
     assert Term(["-c", "80", "sh", "-c", "kill -TERM $$"]).wait() == 128 + signal.SIGTERM
